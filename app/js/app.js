@@ -1,6 +1,7 @@
 import { readExif } from './exif.js';
 import { detectFaces } from './faces.js';
-import { openVault, serializeRef, hydrateRef, MAX_REFS } from './vault.js';
+import { openVault, cloudBackend, serializeRef, hydrateRef, MAX_REFS } from './vault.js';
+import { initAuth } from './auth.js';
 import { decode, scaledCanvas, analyzeCanvas, canvasBlob, skinStats, labToRgb } from './analyze.js';
 import {
   buildProfile, profileStrength, describeProfile, parseDirection, clusterScenes, findBursts,
@@ -43,6 +44,24 @@ const BRIEF_PRESETS = [
   { group: 'Shots', items: [['close-ups', '特写'], ['side profile', '侧脸'], ['half body', '半身'], ['full body', '全身'], ['group shots', '合照'], ['scenery & details', '风景细节']] },
   { group: 'For', items: [['IG carousel', 'IG轮播'], ['TikTok cover', 'TikTok封面'], ['Xiaohongshu cover', '小红书封面'], ['Douyin cover', '抖音封面'], ['profile picture', '头像']] },
 ];
+const STATED = {
+  looks: { label: 'Looks you like', items: [['warm', 'warm'], ['cool', 'cool'], ['moody', 'moody'], ['bright', 'bright & airy'], ['film', 'film'], ['vivid', 'vivid'], ['muted', 'soft & muted'], ['b&w', 'black & white'], ['clean', 'clean girl'], ['old money', 'old money'], ['y2k', 'Y2K'], ['hk retro', 'HK retro'], ['japanese film', 'Japanese film'], ['french', 'French chic'], ['maillard', 'Maillard tones'], ['dopamine', 'dopamine colors'], ['dark academia', 'dark academia'], ['editorial', 'editorial']], max: 8 },
+  shots: { label: 'Shots you like', items: [['close_up', 'Close-up'], ['half_body', 'Half body'], ['full_body', 'Full body'], ['side_profile', 'Side profile'], ['group', 'Group'], ['scene', 'Scene']], max: 6 },
+  avoid: { label: 'Always avoid', items: [['closed eyes', 'closed eyes'], ['motion blur', 'motion blur'], ['cut-off heads', 'cut-off heads'], ['busy backgrounds', 'busy backgrounds'], ['heavy filters', 'heavy filters'], ['awkward expressions', 'awkward expressions'], ['harsh shadows', 'harsh shadows'], ['tilted horizons', 'tilted horizons']], max: 8 },
+  platforms: { label: 'Where you post', items: [['ig', 'Instagram'], ['tt', 'TikTok'], ['xhs', 'Xiaohongshu'], ['dy', 'Douyin']], max: 4 },
+};
+const cleanStated = (x) => {
+  const o = x && typeof x === 'object' ? x : {};
+  const out = {};
+  for (const [k, g] of Object.entries(STATED)) {
+    const ok = new Set(g.items.map((i) => i[0]));
+    out[k] = Array.isArray(o[k]) ? [...new Set(o[k].filter((v) => ok.has(v)))].slice(0, g.max) : [];
+  }
+  out.notes = typeof o.notes === 'string' ? o.notes.slice(0, 300) : '';
+  return out;
+};
+const statedCount = (x) => Object.keys(STATED).reduce((n, k) => n + (x[k]?.length || 0), 0) + (x.notes?.trim() ? 1 : 0);
+
 const SHOT_LABEL = { close_up: 'Close-up', half_body: 'Half body', full_body: 'Full body', side_profile: 'Side profile', group: 'Group', scene: 'Scene' };
 const TAG_LABEL = { moody: 'moody', bright: 'bright', warm: 'warm', cool: 'cool', film: 'film', vivid: 'vivid', muted: 'muted', 'b&w': 'b&w', candid: 'candid', 'no closed eyes': 'no closed eyes' };
 
@@ -56,6 +75,10 @@ const S = {
   server: null, // backend limits from /api/health, fetched when a cull starts
   selMode: 'local', // 'claude': picks come from Claude's selection; 'local': on-device scoring
   ai: null, // Claude selection run: { state: 'preparing'|'analyzing'|'done'|'failed', ... }
+  auth: null, // Supabase accounts (null when not configured): Google sign-in or guest session
+  localVault: null, // this browser's store, kept for moving a guest profile into an account
+  migrate: null, // { refs, taste, stated }: browser profile items not yet in the signed-in account
+  stated: {}, // "Your aesthetic": the creator's explicit preferences
   shotFilter: null, // Pick step: show only one shot category
   trends: null, // brief step: { state: 'loading'|'done'|'failed', list, ... }
 };
@@ -334,10 +357,75 @@ function renderChrome() {
   if (how) how.textContent = t('How it works');
   const tag = $('#brandTag');
   if (tag) tag.textContent = t('cull · edit · cover');
+  const acct = $('#acct');
+  if (acct) {
+    if (!S.auth) acct.innerHTML = '';
+    else if (S.auth.registered()) {
+      const name = S.auth.displayName(), av = S.auth.avatar();
+      acct.innerHTML = `<span class="acct-chip" title="${esc(t('Signed in as {name}', { name }))}">${av ? `<img src="${esc(av)}" alt="" referrerpolicy="no-referrer">` : `<i>${esc((name || '?').slice(0, 1).toUpperCase())}</i>`}<span class="acct-name">${esc(name)}</span></span>
+        <button class="btn sm ghost" data-act="signOut">${t('Sign out')}</button>`;
+    } else acct.innerHTML = `<button class="btn sm primary" data-act="signIn">${t('Sign in with Google')}</button>`;
+  }
+}
+
+// Requests to Claude carry the user's Supabase session (a guest session is started if needed).
+async function authHeaders() {
+  if (!S.auth) return {};
+  return { Authorization: `Bearer ${await S.auth.accessToken()}` };
+}
+
+// Feedback on Claude's picks, saved for signed-in users; it shapes their learned preferences.
+function recordFeedback(action, frames) {
+  if (!S.auth?.registered() || S.vault?.kind !== 'cloud' || !S.ai?.sessionId || !frames.length) return;
+  const rows = frames.map((x) => ({
+    session_id: S.ai.sessionId, action, frame_key: String(x.name).slice(0, 255),
+    ai_rank: S.ai.rankOf?.[x.id] ?? null, shot: x.shot || null, tags: (S.dir.tags || []).slice(0, 20),
+  }));
+  S.vault.addFeedback(rows).catch(() => {});
+}
+
+function saveStated() {
+  S.vault?.saveStated?.(cleanStated(S.stated));
+}
+
+function migrateHTML() {
+  const m = S.migrate;
+  if (!m) return '';
+  return `<div class="ai-banner busy" role="status"><div><b>${tp(m.refs.length, 'This browser has {n} past edit that isn\'t in your account yet.', 'This browser has {n} past edits that aren\'t in your account yet.')}</b>
+    <div class="note">${t('Add them to keep them on every device where you sign in. The copy in this browser stays as it is.')}</div></div>
+    <div class="row"><button class="btn sm primary" data-act="migrate">${t('Add to my account')}</button><button class="btn sm" data-act="migrateLater">${t('Not now')}</button></div></div>`;
+}
+
+// Moves this browser's profile into the signed-in account (refs, and taste/aesthetic if the
+// account has none yet). Never deletes the browser copy.
+async function migrateProfile() {
+  const m = S.migrate;
+  if (!m || S.vault?.kind !== 'cloud') return;
+  S.migrate = null;
+  render();
+  let done = 0;
+  for (const r of m.refs) {
+    setBusy(t('Saving to your profile {i}/{n}', { i: done + 1, n: m.refs.length }));
+    try { await S.vault.putRef(r); done++; } catch (e) { toast(t("Couldn't save {name} to your profile.", { name: r.name })); break; }
+  }
+  if (m.taste) await S.vault.saveTaste(m.taste);
+  if (m.stated) { S.stated = cleanStated(m.stated); await S.vault.saveStated(S.stated); }
+  setBusy(null);
+  const have = new Set(S.refs.map((r) => r.id));
+  S.refs.push(...m.refs.slice(0, done).filter((r) => !have.has(r.id)).map(hydrateRef));
+  if (S.sampleRefs && done) { S.refs = S.refs.filter((r) => r.stored); S.sampleRefs = false; }
+  rebuildProfile();
+  if (S.culled) rescore();
+  if (done) toast(tp(done, 'Added {n} photo to your account.', 'Added {n} photos to your account.'));
+  render();
 }
 
 function go(id) {
   if (!canGo(id)) return;
+  if (id === 'edit' && S.selMode === 'claude' && S.ai?.sessionId && !S.ai.accepted) {
+    S.ai.accepted = true;
+    recordFeedback('accept', S.picks.filter((x) => aiPick(x.id)));
+  }
   S.step = id;
   render();
   window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -383,6 +471,7 @@ function renderLook(app) {
       <div class="row"><span id="busy" class="busy" hidden></span>
         <button class="btn primary" data-go="brief">${t('Next: new shoot →')}</button></div>
     </div>
+    ${migrateHTML()}
     <div class="grid2">
       <div class="panel">
         <label class="drop" id="refDrop" tabindex="0">
@@ -423,6 +512,7 @@ function renderLook(app) {
               <dt>${t('Saturation')}</dt><dd>C* ${p.chroma.toFixed(1)}</dd>
             </dl>` : `<p class="note">${t('Add photos to see your palette, tone curve and color stats.')}</p>`}
         </div>
+        ${aestheticHTML()}
         <div class="panel stack">
           <div class="row" style="justify-content:space-between"><h2>${t('Taste model')}</h2><span class="note mono">${tp(S.duels, '{n} comparison', '{n} comparisons')}</span></div>
           ${weightsHTML(S.weights)}
@@ -432,6 +522,11 @@ function renderLook(app) {
       </aside>
     </div>
   </section>`;
+  $('#statedNotes')?.addEventListener('input', (e) => {
+    S.stated = { ...cleanStated(S.stated), notes: e.target.value.slice(0, 300) };
+    clearTimeout(S.statedTimer);
+    S.statedTimer = setTimeout(saveStated, 700);
+  });
   wireDrop($('#refDrop'), async (files) => {
     if (!files.length) return;
     if (S.sampleRefs) { S.refs = []; S.sampleRefs = false; }
@@ -450,12 +545,28 @@ function renderLook(app) {
   setBusy(S.busy);
 }
 
+// "Your aesthetic": explicit preferences Claude follows on every selection.
+function aestheticHTML() {
+  const st = cleanStated(S.stated);
+  const where = S.vault?.kind === 'cloud' ? t('Saved to your account') : S.auth ? t('Saved in this browser. Sign in to sync.') : t('Saved in this browser');
+  return `<div class="panel stack" id="aesthetic">
+    <div class="row" style="justify-content:space-between"><h2>${t('Your aesthetic')}</h2><span class="note mono">${statedCount(st) ? where : ''}</span></div>
+    <p class="note">${t('Tell Claude what you like. It follows these every time it picks; a brief can still ask for something different.')}</p>
+    ${Object.entries(STATED).map(([k, g]) => `<div class="pgroup"><span class="eyebrow">${t(g.label)}</span><div class="pchips">${g.items.map(([id, label]) =>
+      `<button class="pchip" data-stated="${k}" data-val="${esc(id)}" aria-pressed="${st[k].includes(id)}">${esc(t(label))}</button>`).join('')}</div></div>`).join('')}
+    <label class="pgroup"><span class="eyebrow">${t('In your words')}</span>
+      <textarea id="statedNotes" maxlength="300" rows="2" placeholder="${esc(t('e.g. I like natural light and real laughs, not posed smiles'))}">${esc(st.notes)}</textarea></label>
+  </div>`;
+}
+
 function savedLine() {
   const line = (x) => `<p class="note" style="margin-top:14px">${x}</p>`;
   if (S.booting) return line(t('Loading your saved profile…'));
   if (S.sampleRefs) return line(t("This is a sample profile and isn't saved. Drop your own past edits to replace it. You only need to do this once."));
   if (!S.refs.length) return '';
   if (!S.vault) return line(t('This browser blocks storage, so the profile lasts until you close the page.'));
+  if (S.vault.kind === 'cloud') return line(t('✓ Saved to your account. It loads automatically on every device where you sign in. Only small thumbnails and measurements are kept, never the original files.'));
+  if (S.auth) return `<p class="note" style="margin-top:14px">${t('Saved in this browser only. Sign in with Google to keep your profile on every device.')} <button class="btn sm" data-act="signIn">${t('Sign in with Google')}</button></p>`;
   return line(t(S.vault.kind === 'account'
     ? '✓ Saved to your account. It loads automatically next time, on any device. Only small thumbnails and measurements are kept, never the original files.'
     : '✓ Saved in this browser. It loads automatically next time. Only small thumbnails and measurements are kept, never the original files.'));
@@ -478,6 +589,7 @@ function renderBrief(app) {
       <div class="row"><span id="busy" class="busy" hidden></span>
         <button class="btn hot" data-act="cull" ${S.shots.length ? '' : 'disabled'}>${S.shots.length ? t('Cull {n} frames →', { n: S.shots.length }) : t('Cull frames →')}</button></div>
     </div>
+    ${migrateHTML()}
     <div class="grid2">
       <div class="stack">
         <div class="panel brief">
@@ -581,7 +693,7 @@ async function loadTrends() {
   render();
   try {
     if (route === 'server') {
-      const r = await fetch(apiUrl('/api/trends'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lang: getLang() }), signal: AbortSignal.timeout(180000) });
+      const r = await fetch(apiUrl('/api/trends'), { method: 'POST', headers: { 'Content-Type': 'application/json', ...(await authHeaders()) }, body: JSON.stringify({ lang: getLang() }), signal: AbortSignal.timeout(180000) });
       if (!r.ok) throw await apiError(r);
       const out = await r.json();
       S.trends = { state: 'done', list: out.trends || [], live: true, cached: out.cached, costUsd: out.cached ? null : out.costUsd };
@@ -697,6 +809,10 @@ function inspectorHTML(s) {
 function togglePick(id) {
   const s = byId(id);
   const added = !isPicked(s);
+  if (S.selMode === 'claude' && S.ai?.state === 'done') {
+    if (!added && aiPick(id)) { S.ai.rejects = (S.ai.rejects || 0) + 1; recordFeedback('reject', [s]); }
+    else if (added) { const replacing = (S.ai.rejects || 0) > 0; if (replacing) S.ai.rejects--; recordFeedback(replacing ? 'replace' : 'add', [s]); }
+  }
   const learned = learnFromOverride(S.weights, S.shots, S.picks, s, added);
   if (learned.pairs) {
     S.weights = learned.weights; S.duels += learned.pairs;
@@ -887,6 +1003,8 @@ async function runClaudeSelection() {
       brief: S.brief.slice(0, 500),
       target,
       lang: getLang(),
+      // a guest's aesthetic lives in their browser; a signed-in user's is read from their account by the server
+      ...(S.auth?.registered() ? {} : statedCount(cleanStated(S.stated)) ? { stated: cleanStated(S.stated) } : {}),
       styleTags: S.profile ? describeProfile(S.profile).slice(0, 12) : [],
       references: await Promise.all(refs.filter((r) => !tooBig(r.thumb)).map(async (r, i) => ({ id: `ref-${i + 1}`, data: await toBase64(r.thumb) }))),
       candidates: await Promise.all(cands.filter((s) => !tooBig(s.thumb)).map(async (s) => ({
@@ -908,7 +1026,7 @@ async function runClaudeSelection() {
         body.references.length ? t('next to {n} of your past edits', { n: body.references.length }) : ''].filter(Boolean).join(' ') + (getLang() === 'zh' ? '。' : '.') };
     render();
     const r = await fetch(apiUrl('/api/select'), {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...(await authHeaders()) }, body: JSON.stringify(body),
       signal: AbortSignal.any ? AbortSignal.any([ctrl.signal, AbortSignal.timeout(240000)]) : ctrl.signal,
     });
     if (!r.ok) throw await apiError(r);
@@ -922,6 +1040,7 @@ async function runClaudeSelection() {
       selected: out.selected.filter((x) => sentIds.has(x.id)), ranking,
       rankOf: Object.fromEntries(ranking.map((id, i) => [id, i + 1])),
       usage: out.usage, costUsd: out.costUsd, model: out.model, requestId: out.requestId,
+      sessionId: out.sessionId || null, quota: out.quota || null, personalized: !!out.personalized,
       seconds: Math.round((Date.now() - S.ai.startedAt) / 100) / 10,
     };
     S.lastUsage = out.usage;
@@ -970,11 +1089,12 @@ function aiBannerHTML() {
   if (a.state === 'done') {
     const u = a.usage || {};
     return `<div class="ai-banner ok" role="status"><div><b>${t('Selection complete.')}</b> ${t('Claude chose {k} of {n} photos.', { k: a.selected.length, n: a.sent })}${a.sent < a.total ? ' ' + t('({n} set aside by local checks)', { n: a.total - a.sent }) : ''}
-      <div class="note mono">${esc(a.model || '')} · ${t('{in} in / {out} out tokens', { in: fmtK(u.input_tokens || 0), out: fmtK(u.output_tokens || 0) })} · ${t('est. {cost}', { cost: fmtUsd(a.costUsd) })} · ${a.seconds}s${a.requestId ? ` · ${t('request')} ${esc(a.requestId.slice(0, 8))}` : ''}</div></div></div>`;
+      <div class="note mono">${esc(a.model || '')} · ${t('{in} in / {out} out tokens', { in: fmtK(u.input_tokens || 0), out: fmtK(u.output_tokens || 0) })} · ${t('est. {cost}', { cost: fmtUsd(a.costUsd) })} · ${a.seconds}s${a.quota ? ` · ${t('{used} of {limit} today', a.quota)}` : ''}${a.requestId ? ` · ${t('request')} ${esc(a.requestId.slice(0, 8))}` : ''}</div>
+      ${a.personalized ? `<div class="note">${t(S.auth?.registered() ? 'Picked with your saved aesthetic and past choices.' : 'Picked with your saved aesthetic.')}</div>` : ''}</div></div>`;
   }
   if (a.state === 'failed') return `<div class="ai-banner err" role="alert"><div><b>${t('AI selection failed.')}</b> ${esc(a.message)}${a.code && !a.cancelled ? ` <span class="mono note">(${esc(a.code)}${a.requestId ? ' · ' + esc(a.requestId.slice(0, 8)) : ''})</span>` : ''}
       <div class="note">${t('No photos were picked. Nothing is chosen for you until you decide.')}</div></div>
-      <div class="row"><button class="btn sm primary" data-act="runAi">${t('Try Claude again')}</button><button class="btn sm" data-act="localSelect">${t('Use local-only selection')}</button></div></div>`;
+      <div class="row">${S.auth && !S.auth.registered() && /auth|session|quota|guest/.test(a.code || '') ? `<button class="btn sm primary" data-act="signIn">${t('Sign in with Google')}</button>` : ''}<button class="btn sm ${S.auth && !S.auth.registered() && /auth|session|quota|guest/.test(a.code || '') ? '' : 'primary'}" data-act="runAi">${t('Try Claude again')}</button><button class="btn sm" data-act="localSelect">${t('Use local-only selection')}</button></div></div>`;
   if (a.state === 'local') {
     const why = a.auto ? t("This sample was picked on your device when the page opened; Claude hasn't looked at it yet.")
       : !claudeRoute() ? t("Claude isn't connected on this page, so these picks come from on-device scoring.")
@@ -1358,6 +1478,7 @@ async function fullRender(s, side = 4096) {
 const outName = (s, suffix = 'loupe') => s.name.replace(/\.[^.]+$/, '') + `-${suffix}.jpg`;
 
 async function exportOne(s) {
+  if (S.selMode === 'claude' && S.ai?.rankOf?.[s.id]) recordFeedback('export', [s]);
   setBusy(t('Rendering full size…'));
   const blob = await canvasBlob(await fullRender(s), 'image/jpeg', 0.93);
   setBusy(null);
@@ -1366,6 +1487,7 @@ async function exportOne(s) {
 
 async function exportAll() {
   if (!window.JSZip) { for (const s of S.picks) await exportOne(s); return; }
+  if (S.selMode === 'claude') recordFeedback('export', S.picks.filter((x) => S.ai?.rankOf?.[x.id]));
   const zip = new window.JSZip();
   for (let i = 0; i < S.picks.length; i++) {
     const s = S.picks[i];
@@ -1485,6 +1607,15 @@ document.addEventListener('click', async (e) => {
   if (goBtn) { go(goBtn.dataset.go); return; }
   const ex = e.target.closest('[data-example]');
   if (ex) { S.brief = ex.dataset.example; $('#briefText').value = S.brief; $('#parsed').innerHTML = parsedChips(parseDirection(S.brief)); return; }
+  const st = e.target.closest('[data-stated]');
+  if (st) {
+    const k = st.dataset.stated, v = st.dataset.val, cur = cleanStated(S.stated);
+    cur[k] = cur[k].includes(v) ? cur[k].filter((x) => x !== v) : [...cur[k], v].slice(0, STATED[k].max);
+    S.stated = cur;
+    saveStated();
+    st.setAttribute('aria-pressed', cur[k].includes(v));
+    return;
+  }
   const pre = e.target.closest('[data-preset]');
   if (pre) { addToBrief(pre.dataset.preset); $('#briefText').value = S.brief; $('#parsed').innerHTML = parsedChips(parseDirection(S.brief)); return; }
   const tr = e.target.closest('[data-trend]');
@@ -1518,6 +1649,16 @@ document.addEventListener('click', async (e) => {
     case 'cull': startCull(); break;
     case 'runAi': runClaudeSelection(); break;
     case 'trends': loadTrends(); break;
+    case 'signIn': {
+      const { error } = (await S.auth?.signInWithGoogle()) || {};
+      if (error) toast(t("Couldn't start Google sign-in: {err}", { err: error.message }));
+      break;
+    }
+    case 'signOut': await S.auth?.signOut(); location.reload(); break;
+    case 'migrate': migrateProfile(); break;
+    case 'migrateLater':
+      try { localStorage.setItem(`loupe.migrateLater.${S.auth?.user()?.id}`, String(S.migrate?.refs.length || 0)); } catch (e) { /* storage blocked */ }
+      S.migrate = null; render(); break;
     case 'stopAi': S.ai?.ctrl?.abort(); break;
     case 'localSelect': useLocalSelection(); break;
     case 'inspect': S.inspect = id; render(); break;
@@ -1574,9 +1715,49 @@ async function backfillShapes() {
 
 (async function boot() {
   render();
-  S.vault = await openVault(capability);
+  const local = await openVault(capability);
+  S.localVault = local;
+  S.vault = local;
+  // Accounts (Supabase) when the backend has them configured; not inside the Claude artifact.
+  if (API_BASE !== null) {
+    try { S.auth = await initAuth(apiUrl); } catch (e) { S.auth = null; }
+    if (S.auth) {
+      const was = S.auth.registered();
+      S.auth.onChange(() => { if (S.auth.registered() !== was) location.reload(); }); // sign-in/out in another tab
+      if (was) S.vault = cloudBackend(S.auth.client, S.auth.user().id);
+      renderChrome();
+    }
+  }
   let stored = [], taste = null;
-  try { stored = (await S.vault?.loadRefs()) || []; taste = await S.vault?.loadTaste(); } catch (e) { /* start fresh */ }
+  try {
+    stored = (await S.vault?.loadRefs()) || [];
+    taste = await S.vault?.loadTaste();
+    S.stated = cleanStated(await S.vault?.loadStated?.());
+  } catch (e) {
+    if (S.vault?.kind === 'cloud') {
+      // don't silently show an empty account: say so and use this browser's copy for now
+      toast(t("Couldn't load your account's profile ({err}). Showing this browser's copy.", { err: e.message }));
+      S.vault = local;
+      try { stored = (await local?.loadRefs()) || []; taste = await local?.loadTaste(); S.stated = cleanStated(await local?.loadStated?.()); } catch (e2) { /* start fresh */ }
+    }
+  }
+  if (S.vault?.kind === 'cloud' && local) {
+    // the browser may hold a profile from before signing in: never lose it
+    try {
+      const have = new Set(stored.map((r) => r.id));
+      const localRefs = ((await local.loadRefs()) || []).filter((r) => !have.has(r.id));
+      const localTaste = await local.loadTaste(), localStated = cleanStated(await local.loadStated?.());
+      const m = { refs: localRefs, taste: !taste && localTaste?.duels ? localTaste : null, stated: !statedCount(S.stated) && statedCount(localStated) ? localStated : null };
+      let later = null;
+      try { later = localStorage.getItem(`loupe.migrateLater.${S.auth.user().id}`); } catch (e) { /* storage blocked */ }
+      if (!stored.length && (m.refs.length || m.taste || m.stated)) {
+        // first sign-in on this browser: move it all in automatically
+        S.migrate = m; await migrateProfile();
+        stored = (await S.vault.loadRefs()) || [];
+        taste = m.taste || taste;
+      } else if (m.refs.length && String(m.refs.length) !== later) S.migrate = m;
+    } catch (e) { /* nothing to move */ }
+  }
   if (taste?.weights) { S.weights = { ...DEFAULT_WEIGHTS, ...taste.weights }; S.duels = taste.duels || 0; }
   S.booting = false;
   if (stored.length) {

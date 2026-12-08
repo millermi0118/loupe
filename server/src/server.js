@@ -8,6 +8,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { HttpError, parseSelectRequest } from './validate.js';
 import { mapUpstreamError } from './judge.js';
+import { sanitizeExplicit, inferPreferences, preferencesText } from './preferences.js';
 
 const TYPES = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8',
@@ -58,7 +59,7 @@ function readBody(req, maxBytes) {
   });
 }
 
-export function createServer({ config, select: runSelect, trends: runTrends = null, budget = null, logger = consoleLogger }) {
+export function createServer({ config, select: runSelect, trends: runTrends = null, budget = null, auth = null, db = null, logger = consoleLogger }) {
   const allow = rateLimiter(config.rateLimitPerMinute);
   let active = 0;
 
@@ -80,6 +81,22 @@ export function createServer({ config, select: runSelect, trends: runTrends = nu
     if (!allow(clientIp(req))) throw new HttpError(429, 'rate_limited', 'Too many requests. Wait a minute and try again.');
   }
 
+  // Accounts on: every Claude endpoint needs a verified Supabase session (Google user or guest)
+  // and takes one unit of that user's daily quota.
+  async function authorize(req, kind) {
+    if (!auth) return null;
+    const user = await auth(req);
+    const q = config.quotas[kind];
+    const limit = user.anonymous ? q.guest : q.user;
+    const n = await db.consumeQuota(user.id, kind, limit);
+    if (n < 0) {
+      throw new HttpError(429, 'quota_exceeded', user.anonymous
+        ? `Guests can use this ${limit} times a day. Sign in with Google for more.`
+        : `You've reached today's limit of ${limit}. It resets at midnight UTC.`);
+    }
+    return { ...user, used: n, limit };
+  }
+
   async function trends(req, res, rid) {
     if (!runTrends) throw new HttpError(404, 'not_found', 'Not found');
     guardPaid(req);
@@ -87,8 +104,10 @@ export function createServer({ config, select: runSelect, trends: runTrends = nu
     let body;
     try { body = JSON.parse(raw.toString('utf8') || '{}'); } catch { throw new HttpError(400, 'invalid_json', 'Body is not valid JSON'); }
     if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some((k) => k !== 'lang')) throw new HttpError(400, 'invalid_body', 'Send {"lang": "en" | "zh"}');
+    const user = await authorize(req, 'trends');
     const out = await runTrends({ lang: body.lang ?? 'en' }, { rid });
-    sendJson(res, 200, { requestId: rid, ...out });
+    if (user && out.costUsd && !out.cached) db.addCost(user.id, 'trends', out.costUsd).catch(() => {});
+    sendJson(res, 200, { requestId: rid, ...out, ...(user ? { quota: { used: user.used, limit: user.limit } } : {}) });
   }
 
   async function serveStatic(req, res, urlPath) {
@@ -122,6 +141,18 @@ export function createServer({ config, select: runSelect, trends: runTrends = nu
     let body;
     try { body = JSON.parse(raw.toString('utf8')); } catch { throw new HttpError(400, 'invalid_json', 'Body is not valid JSON'); }
     const input = parseSelectRequest(body, config.limits);
+    const user = await authorize(req, 'select');
+
+    // Preferences: a signed-in user's come from the database (never from the request); a guest's
+    // come from their browser. Learned preferences are refreshed from recent feedback.
+    let explicit = input.stated, inferred = null;
+    if (user && !user.anonymous) {
+      const prefs = await db.getPreferences(user.id);
+      explicit = prefs.explicit;
+      inferred = inferPreferences(await db.recentFeedback(user.id));
+      if (inferred.feedback) db.saveInferred(user.id, inferred).catch((e) => logger.error({ rid, event: 'save_inferred_failed', error: e.message }));
+    }
+    input.preferences = preferencesText(sanitizeExplicit(explicit), inferred);
 
     active++;
     const ctrl = new AbortController();
@@ -129,10 +160,25 @@ export function createServer({ config, select: runSelect, trends: runTrends = nu
     const onClose = () => { if (!res.writableEnded) ctrl.abort(); };
     res.on('close', onClose);
     try {
-      logger.info({ rid, event: 'select_received', references: input.references.length, candidates: input.candidates.length, target: input.target,
+      logger.info({ rid, event: 'select_received', user: user?.id, guest: user?.anonymous, personalized: Boolean(input.preferences), references: input.references.length, candidates: input.candidates.length, target: input.target,
         imageBytes: [...input.references, ...input.candidates].reduce((s, x) => s + x.bytes, 0) });
-      const out = await runSelect(input, { signal: ctrl.signal, rid });
-      sendJson(res, 200, { requestId: rid, ...out });
+      let out;
+      // signed-in users only: guests keep no saved history (their quota is still counted)
+      const session = (status, extra) => (user && !user.anonymous ? db.recordSession({
+        user_id: user.id, status, request_id: rid, brief: input.brief, lang: input.lang, target: input.target, candidates: input.candidates.length, ...extra,
+      }).catch((e) => { logger.error({ rid, event: 'record_session_failed', error: e.message }); return null; }) : null);
+      try {
+        out = await runSelect(input, { signal: ctrl.signal, rid });
+      } catch (e) {
+        await session('failure', { error_code: mapUpstreamError(e).code });
+        throw e;
+      }
+      if (user) db.addCost(user.id, 'select', out.costUsd).catch(() => {});
+      const sessionId = await session('success', {
+        model: out.model, input_tokens: out.usage?.input_tokens, output_tokens: out.usage?.output_tokens, cost_usd: out.costUsd,
+        selected: out.selected, ranking: out.ranking,
+      });
+      sendJson(res, 200, { requestId: rid, ...out, sessionId, personalized: Boolean(input.preferences), ...(user ? { quota: { used: user.used, limit: user.limit } } : {}) });
     } finally {
       active--;
       clearTimeout(timer);
@@ -155,7 +201,7 @@ export function createServer({ config, select: runSelect, trends: runTrends = nu
       res.setHeader('Vary', 'Origin');
       if (req.method === 'OPTIONS') {
         if (!origin || !config.allowedOrigins.has(origin)) return sendJson(res, 403, { error: { code: 'origin_not_allowed', message: 'This origin may not use the API' } });
-        res.writeHead(204, { ...SECURITY_HEADERS, 'Access-Control-Allow-Methods': 'GET, POST', 'Access-Control-Allow-Headers': 'Content-Type', 'Access-Control-Max-Age': '600' });
+        res.writeHead(204, { ...SECURITY_HEADERS, 'Access-Control-Allow-Methods': 'GET, POST', 'Access-Control-Allow-Headers': 'Content-Type, Authorization', 'Access-Control-Max-Age': '600' });
         return res.end();
       }
     }
@@ -164,6 +210,15 @@ export function createServer({ config, select: runSelect, trends: runTrends = nu
         if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed', 'Use GET');
         const { maxReferences, maxCandidates, maxImageBytes, maxImageSide } = config.limits;
         return sendJson(res, 200, { ok: true, judge: true, trends: !!runTrends, model: config.model, limits: { maxReferences, maxCandidates, maxImageBytes, maxImageSide } });
+      }
+      // Public settings the page needs to start sign-in. Never includes secret keys.
+      if (url.pathname === '/api/config') {
+        if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed', 'Use GET');
+        const sb = config.supabase;
+        return sendJson(res, 200, {
+          accounts: sb ? { supabaseUrl: sb.url, publishableKey: sb.publishableKey, turnstileSiteKey: sb.turnstileSiteKey } : null,
+          quotas: sb ? config.quotas : null,
+        });
       }
       if (url.pathname === '/api/select') {
         if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed', 'Use POST');

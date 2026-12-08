@@ -95,7 +95,7 @@ const cleanBrief = (s) => s.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/
 
 export function parseSelectRequest(body, limits) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, 'invalid_body', 'Body must be a JSON object');
-  const allowed = new Set(['brief', 'target', 'styleTags', 'lang', 'references', 'candidates']);
+  const allowed = new Set(['brief', 'target', 'styleTags', 'lang', 'stated', 'references', 'candidates']);
   const extra = Object.keys(body).filter((k) => !allowed.has(k));
   if (extra.length) throw new HttpError(400, 'unknown_field', `Unknown field: ${extra[0]}`);
 
@@ -128,5 +128,7 @@ export function parseSelectRequest(body, limits) {
     if (ids.has(x.id)) throw new HttpError(400, 'duplicate_id', `Duplicate id: ${x.id}`);
     ids.add(x.id);
   }
-  return { brief: cleanBrief(brief), target, styleTags, lang, references, candidates };
+  const stated = body.stated ?? null;
+  if (stated !== null && (typeof stated !== 'object' || Array.isArray(stated) || JSON.stringify(stated).length > 4000)) throw new HttpError(400, 'invalid_stated', 'stated must be a small object');
+  return { brief: cleanBrief(brief), target, styleTags, lang, stated, references, candidates };
 }

@@ -62,5 +62,18 @@ export function loadConfig(env = process.env) {
     requestTimeoutMs: int(env.REQUEST_TIMEOUT_MS, 180000, 5000, 600000),
     // estimated Anthropic spend per UTC day before /api/select refuses (0 = no cap)
     dailyBudgetUsd: Math.max(0, Number.parseFloat(env.DAILY_BUDGET_USD ?? '5') || 0),
+    // Accounts (Supabase). All three must be set to turn accounts on; without them the server
+    // works as before (no sign-in, browser-only profiles).
+    supabase: env.SUPABASE_URL && env.SUPABASE_PUBLISHABLE_KEY && env.SUPABASE_SECRET_KEY ? {
+      url: env.SUPABASE_URL.replace(/\/+$/, ''),
+      publishableKey: env.SUPABASE_PUBLISHABLE_KEY, // public: safe in the browser, RLS protects data
+      secretKey: env.SUPABASE_SECRET_KEY, // server only
+      turnstileSiteKey: env.TURNSTILE_SITE_KEY || null, // public; set when CAPTCHA is on in Supabase
+    } : null,
+    // Daily Claude quotas per user (UTC day). Guests are Supabase anonymous users.
+    quotas: {
+      select: { user: int(env.QUOTA_SELECT_USER, 30, 0, 10000), guest: int(env.QUOTA_SELECT_GUEST, 3, 0, 10000) },
+      trends: { user: int(env.QUOTA_TRENDS_USER, 10, 0, 10000), guest: int(env.QUOTA_TRENDS_GUEST, 2, 0, 10000) },
+    },
   };
 }
