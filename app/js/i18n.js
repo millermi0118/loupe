@@ -226,6 +226,26 @@ const ZH = {
   'subject runs under app UI': '主体被界面遮挡', 'Bright and airy': '明亮通透', 'on the dark side': '偏暗',
   'No face found: framed on the strongest subject': '未识别到人脸：按最突出的主体构图', 'Eyes at {p}% height': '眼睛在 {p}% 高度', 'face fills {p}%': '脸占 {p}%', '{p}% zoom': '放大 {p}%',
 
+  // accounts
+  'Signed in as {name}': '已登录：{name}', 'Sign out': '退出登录', 'Sign in with Google': '使用 Google 登录',
+  "This browser has {n} past edits that aren't in your account yet.": '这个浏览器里有 {n} 张过往作品还没加入你的账号。',
+  'Add them to keep them on every device where you sign in. The copy in this browser stays as it is.': '加入后，在任何登录的设备上都能使用。这个浏览器里的副本保持不变。',
+  'Add to my account': '加入我的账号', 'Not now': '暂不', 'Added {n} photos to your account.': '已将 {n} 张照片加入你的账号。',
+  'Saved to your account': '已保存到账号', 'Saved in this browser. Sign in to sync.': '已保存在此浏览器。登录后可同步。', 'Saved in this browser': '已保存在此浏览器',
+  '✓ Saved to your account. It loads automatically on every device where you sign in. Only small thumbnails and measurements are kept, never the original files.': '✓ 已保存到你的账号，在任何登录的设备上都会自动加载。只保存小缩略图和测量数据，从不保存原图。',
+  'Saved in this browser only. Sign in with Google to keep your profile on every device.': '目前只保存在这个浏览器。用 Google 登录，就能在所有设备上使用你的档案。',
+  '{used} of {limit} today': '今日已用 {used}/{limit}', 'Picked with your saved aesthetic and past choices.': '已参考你保存的审美偏好和过往选择。', 'Picked with your saved aesthetic.': '已参考你保存的审美偏好。',
+  "Couldn't start Google sign-in: {err}": '无法开始 Google 登录：{err}',
+  "Couldn't load your account's profile ({err}). Showing this browser's copy.": '无法加载账号中的档案（{err}），先显示这个浏览器里的副本。',
+  // your aesthetic
+  'Your aesthetic': '我的审美', 'Tell Claude what you like. It follows these every time it picks; a brief can still ask for something different.': '告诉 Claude 你喜欢什么。每次选片它都会遵循；单次需求仍可另外指定。',
+  'In your words': '用你的话说', 'e.g. I like natural light and real laughs, not posed smiles': '例如：喜欢自然光和真实的笑，不要摆拍的假笑',
+  'Looks you like': '喜欢的风格', 'Shots you like': '喜欢的景别', 'Always avoid': '一定要避免', 'Where you post': '发布平台',
+  'bright & airy': '明亮通透', 'soft & muted': '柔和低饱和', 'black & white': '黑白', 'clean girl': '干净韩系', 'old money': '老钱风', 'HK retro': '港风',
+  'Japanese film': '日系胶片', 'French chic': '法式', 'Maillard tones': '美拉德', 'dopamine colors': '多巴胺撞色', 'dark academia': '暗黑学院', editorial: '高级杂志感',
+  'closed eyes': '闭眼', 'motion blur': '拍糊', 'cut-off heads': '头被切掉', 'busy backgrounds': '背景杂乱', 'heavy filters': '重滤镜',
+  'awkward expressions': '表情尴尬', 'harsh shadows': '生硬阴影', 'tilted horizons': '地平线歪斜',
+
   // uploads, saving, misc
   'Converting {what}…': '正在转换 {what}…', "Couldn't read {n} files ({names}).": '有 {n} 个文件无法读取（{names}）。',
   'PDF: only the first {max} pages were added ({skipped} skipped).': 'PDF：只添加了前 {max} 页（跳过 {skipped} 页）。',

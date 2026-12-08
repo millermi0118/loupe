@@ -23,11 +23,11 @@ function metaLine(n, m) {
 export const SHOTS = ['close_up', 'half_body', 'full_body', 'side_profile', 'group', 'scene'];
 const LANG_NAMES = { en: 'English', zh: 'Simplified Chinese' };
 
-export function selectPrompt({ nRefs, n, target, brief, styleTags = [], metas = [], lang = 'en' }) {
+export function selectPrompt({ nRefs, n, target, brief, styleTags = [], metas = [], lang = 'en', preferences = '' }) {
   return `You are culling a photo shoot for a content creator and choosing which photos they should post.
 ${nRefs ? `Images 1 to ${nRefs} are photos this creator already edited and posted. Study them for the creator's taste: subjects, poses, angles, expressions, framing and mood.
 Images ${nRefs + 1} to ${nRefs + n} are candidates from a new shoot. Call them photo 1 to ${n}.` : `The ${n} images are candidates from a new shoot, photo 1 to ${n}.`}
-The creator's brief: "${brief.replace(/"/g, "'")}"${styleTags.length ? `\nTheir usual editing style: ${styleTags.join(', ')}.` : ''}
+The creator's brief: "${brief.replace(/"/g, "'")}"${styleTags.length ? `\nTheir usual editing style: ${styleTags.join(', ')}.` : ''}${preferences ? `\n\n${preferences}` : ''}
 
 Choose the ${target} best photos to post.
 Judge from what you see in each image. The notes below come from simple automatic checks and capture data; use them as hints, and trust the image when they disagree.

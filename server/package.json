@@ -10,9 +10,14 @@
     "test": "node --test test/"
   },
   "engines": {
-    "node": ">=18.18"
+    "node": ">=22"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^1.10.0"
+    "@anthropic-ai/sdk": "^1.10.0",
+    "@supabase/supabase-js": "2.119.2",
+    "jose": "6.2.18"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "0.5.17"
   }
 }

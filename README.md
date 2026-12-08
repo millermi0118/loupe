@@ -16,6 +16,15 @@ Built for creators (Gen Z, Gen Alpha) and the entertainment industry.
 
 The full design, including what changes for production, is in [`app/blueprint.html`](app/blueprint.html) (also linked as "How it works" in the app).
 
+## Accounts and personalized picks
+
+Guests can try everything, with a small daily Claude quota, and their profile stays in their browser.
+**Sign in with Google** to save the profile (past edits, taste, "Your aesthetic") to the account and use it
+on every device; a guest profile is moved in on first sign-in. Claude's picks follow the saved aesthetic and
+what the creator kept or removed in past selections. Supabase (Auth + Postgres + private storage, Row Level
+Security on everything) is optional: without its settings Loupe runs guest-only. Setup:
+[`docs/supabase-setup.md`](docs/supabase-setup.md).
+
 ## Languages, briefs, formats, shot types
 
 - **Languages:** English and 简体中文, picked from the browser language or the switcher in the header. Briefs can be written in either; Claude answers in the chosen language. Strings live in `app/js/i18n.js` (English text is the key; add a language by adding a dictionary).
@@ -66,6 +75,7 @@ app/
     engine.js       profile, brief parsing, clustering, bursts, scoring, ranker, selection
     analyze.js      per-photo measurements, embeddings, skin stats
     faces.js        face detection + 68 landmarks (face-api / TF.js)
+    auth.js         Supabase sign-in (Google, guest sessions)
     i18n.js         interface languages (English, 简体中文)
     shots.js        shot categories (close-up, full body, ...)
     formats.js      HEIC and PDF uploads
@@ -78,7 +88,9 @@ app/
   models/           face detector + landmark weights (JSON)
 server/             local Node backend: POST /api/select judges photos via the Anthropic API
   src/              config, validation, prompt, judge (SDK call), HTTP server
-  test/             node --test suite (fake Anthropic client, no network)
+  test/             node --test suite (fake Anthropic client, PGlite for RLS, no network)
+supabase/migrations/  database schema, Row Level Security, quota functions
+docs/supabase-setup.md  accounts setup
 ROADMAP.md          ideas and next steps
 ```
 

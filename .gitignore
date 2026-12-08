@@ -5,3 +5,6 @@ node_modules/
 photos/
 *.heic
 .env
+
+# OAuth client secrets downloaded from Google Cloud: never commit
+client_secret_*.json

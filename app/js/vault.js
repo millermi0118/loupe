@@ -1,7 +1,10 @@
 // Keeps the style profile between visits, so past edits are uploaded once.
-// Signed in on the published page: the viewer's private space in the artifact database
-// (follows their account across devices). Otherwise: this browser's IndexedDB.
-// Only a small thumbnail and the measurements are stored, never the original file.
+//  - Signed in with Google (Supabase): the user's own rows and private thumbnail folder,
+//    protected by Row Level Security. Follows them to every device.
+//  - Inside the published Claude artifact: the viewer's private space in the artifact database.
+//  - Otherwise (guests): this browser's IndexedDB.
+// Only a small thumbnail (320px) and the measurements are stored, never the original file.
+// Each backend also keeps the creator's stated preferences ("Your aesthetic").
 
 export const MAX_REFS = 150;
 const FEAT_KEYS = ['meanL', 'stdL', 'meanA', 'stdA', 'meanB', 'stdB', 'chroma', 'colorfulness', 'clutter', 'skinFrac', 'comp', 'aspect', 'centroid', 'q', 'palette'];
@@ -41,9 +44,12 @@ function dbBackend(db, uid) {
   const root = `data/users/${uid}`;
   const refs = db.collection(`${root}/profile/refs`);
   const taste = db.doc(`${root}/taste`);
+  const stated = db.doc(`${root}/stated`);
   let tasteChain = Promise.resolve(), pendingTaste = null;
   return {
     kind: 'account',
+    async loadStated() { const s = await stated.get(); return s.exists ? s.data() : null; },
+    saveStated: (v) => stated.set(v).catch(() => {}),
     async loadRefs() { return (await refs.limit(MAX_REFS).get()).docs.map((d) => d.data()); },
     putRef: (r) => refs.doc(r.id).set(r),
     delRef: (id) => refs.doc(id).delete(),
@@ -85,9 +91,73 @@ function idbBackend() {
         clear: () => run('refs', 'readwrite', (s) => s.clear()),
         loadTaste: () => run('kv', 'readonly', (s) => s.get('taste')),
         saveTaste: (v) => run('kv', 'readwrite', (s) => s.put(v, 'taste')).catch(() => {}),
+        loadStated: () => run('kv', 'readonly', (s) => s.get('stated')),
+        saveStated: (v) => run('kv', 'readwrite', (s) => s.put(v, 'stated')).catch(() => {}),
       });
     };
   });
+}
+
+/* ---- Supabase account (signed in with Google) ---- */
+
+const BUCKET = 'reference-thumbs';
+const blobToDataUrl = (b) => new Promise((res, rej) => { const fr = new FileReader(); fr.onload = () => res(fr.result); fr.onerror = rej; fr.readAsDataURL(b); });
+
+export function cloudBackend(sb, uid) {
+  const must = ({ data, error }) => { if (error) throw Object.assign(new Error(error.message), { code: error.code }); return data; };
+  const thumbPath = (id) => `${uid}/${id}.jpg`;
+  // one preferences write at a time; rapid changes collapse into the latest
+  const queue = (field) => {
+    let chain = Promise.resolve(), pending = null;
+    return (v) => {
+      const first = pending === null;
+      pending = v;
+      if (first) chain = chain.then(async () => { const x = pending; pending = null; must(await sb.from('style_preferences').upsert({ user_id: uid, [field]: x }, { onConflict: 'user_id' })); }).catch(() => {});
+      return chain;
+    };
+  };
+  const prefs = async () => must(await sb.from('style_preferences').select('explicit, taste').eq('user_id', uid).maybeSingle()) || {};
+  return {
+    kind: 'cloud',
+    async loadRefs() {
+      const rows = must(await sb.from('reference_photos').select('*').eq('user_id', uid).order('added_at').limit(MAX_REFS));
+      const paths = rows.map((r) => r.thumb_path).filter(Boolean);
+      const signed = paths.length ? must(await sb.storage.from(BUCKET).createSignedUrls(paths, 600)) : [];
+      const urlOf = new Map(signed.filter((x) => x.signedUrl).map((x) => [x.path, x.signedUrl]));
+      const out = [];
+      await Promise.all(rows.map(async (r) => {
+        const url = urlOf.get(r.thumb_path);
+        if (!url) return; // thumbnail missing: skip rather than show a broken profile entry
+        try {
+          const thumb = await blobToDataUrl(await (await fetch(url)).blob());
+          out.push({ id: r.id, name: r.name, addedAt: Date.parse(r.added_at), thumb, feat: r.feat, skin: r.skin, faceChecked: r.face_checked, shape: r.shape, shapeChecked: r.shape_checked });
+        } catch (e) { /* skip unreadable thumbnail */ }
+      }));
+      return out.sort((a, b) => a.addedAt - b.addedAt);
+    },
+    async putRef(r) {
+      if (!r.thumb) throw new Error('missing thumbnail');
+      must(await sb.storage.from(BUCKET).upload(thumbPath(r.id), dataUrlBlob(r.thumb), { upsert: true, contentType: 'image/jpeg' }));
+      must(await sb.from('reference_photos').upsert({
+        user_id: uid, id: r.id, name: r.name, added_at: new Date(r.addedAt || Date.now()).toISOString(),
+        feat: r.feat, skin: r.skin, shape: r.shape, face_checked: !!r.faceChecked, shape_checked: !!r.shapeChecked, thumb_path: thumbPath(r.id),
+      }, { onConflict: 'user_id,id' }));
+    },
+    async delRef(id) {
+      must(await sb.from('reference_photos').delete().eq('user_id', uid).eq('id', id));
+      await sb.storage.from(BUCKET).remove([thumbPath(id)]);
+    },
+    async clear() {
+      const rows = must(await sb.from('reference_photos').select('id').eq('user_id', uid));
+      must(await sb.from('reference_photos').delete().eq('user_id', uid));
+      if (rows.length) await sb.storage.from(BUCKET).remove(rows.map((r) => thumbPath(r.id)));
+    },
+    async loadTaste() { const p = await prefs(); return p.taste && Object.keys(p.taste).length ? p.taste : null; },
+    saveTaste: queue('taste'),
+    async loadStated() { const p = await prefs(); return p.explicit && Object.keys(p.explicit).length ? p.explicit : null; },
+    saveStated: queue('explicit'),
+    async addFeedback(rows) { must(await sb.from('selection_feedback').insert(rows)); },
+  };
 }
 
 export async function openVault(capability) {
