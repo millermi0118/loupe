@@ -97,12 +97,14 @@ function boxBlur(src, w, h, r, channels) {
 
 // How far to move this face toward the creator's retouched faces.
 export function facePlan(ref, photo, adj) {
-  if (!photo) return null;
+  // Manual smoothing does not require measurable skin statistics.
+  const manual = Math.max(0, Math.min(1, Number(adj.skin) || 0));
+  if (!photo) return manual > 0 ? { smooth: manual, dL: 0, da: 0, db: 0 } : null;
   const m = ref ? adj.match : 0;
   const auto = ref ? Math.max(0, Math.min(0.85, (photo.tex - ref.tex) / Math.max(photo.tex, 0.01))) : 0;
   const clamp = (v, lim) => Math.max(-lim, Math.min(lim, v));
   return {
-    smooth: Math.min(1, auto * m + adj.skin),
+    smooth: Math.min(1, auto * m + manual),
     dL: ref ? clamp(ref.L - photo.L, 12) * m : 0,
     da: ref ? clamp(ref.a - photo.a, 8) * m : 0,
     db: ref ? clamp(ref.b - photo.b, 8) * m : 0,
