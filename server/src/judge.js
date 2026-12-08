@@ -11,7 +11,7 @@ const FALLBACK_BETA = 'server-side-fallback-2026-07-01';
 
 export function createSelector({ client, model, effort, fallbacks, logger, budget }) {
   return async function select(input, { signal, rid } = {}) {
-    const { brief, target, styleTags, references, candidates } = input;
+    const { brief, target, styleTags, lang, references, candidates } = input;
     const image = (x) => ({ type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: x.data } });
     const params = {
       model,
@@ -22,7 +22,7 @@ export function createSelector({ client, model, effort, fallbacks, logger, budge
         content: [
           ...references.map(image),
           ...candidates.map(image),
-          { type: 'text', text: selectPrompt({ nRefs: references.length, n: candidates.length, target, brief, styleTags, metas: candidates.map((c) => c.meta) }) },
+          { type: 'text', text: selectPrompt({ nRefs: references.length, n: candidates.length, target, brief, styleTags, lang, metas: candidates.map((c) => c.meta) }) },
         ],
       }],
     };

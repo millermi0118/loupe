@@ -58,9 +58,38 @@ function readBody(req, maxBytes) {
   });
 }
 
-export function createServer({ config, select: runSelect, budget = null, logger = consoleLogger }) {
+export function createServer({ config, select: runSelect, trends: runTrends = null, budget = null, logger = consoleLogger }) {
   const allow = rateLimiter(config.rateLimitPerMinute);
   let active = 0;
+
+  // Behind Render's proxy every request comes from the proxy; the proxy appends the real client
+  // address as the LAST X-Forwarded-For entry (earlier entries are client-supplied and spoofable).
+  const clientIp = (req) => {
+    const xff = config.trustProxy && String(req.headers['x-forwarded-for'] || '').split(',').map((s) => s.trim()).filter(Boolean);
+    return (xff && xff.at(-1)) || req.socket.remoteAddress || 'unknown';
+  };
+
+  // Checks shared by every endpoint that spends Anthropic credits.
+  function guardPaid(req) {
+    const origin = req.headers.origin;
+    // Browsers always send Origin on cross-site POSTs; refusing unknown ones stops other sites
+    // from spending this server's Anthropic credits through a visitor's browser.
+    if (origin && !config.allowedOrigins.has(origin)) throw new HttpError(403, 'origin_not_allowed', 'This origin may not use the API');
+    if (!/^application\/json\b/i.test(req.headers['content-type'] || '')) throw new HttpError(415, 'unsupported_media_type', 'Send application/json');
+    if (budget?.exhausted()) throw new HttpError(503, 'budget_exhausted', "Today's Claude budget for this server is used up. Try again tomorrow or use local selection.");
+    if (!allow(clientIp(req))) throw new HttpError(429, 'rate_limited', 'Too many requests. Wait a minute and try again.');
+  }
+
+  async function trends(req, res, rid) {
+    if (!runTrends) throw new HttpError(404, 'not_found', 'Not found');
+    guardPaid(req);
+    const raw = await readBody(req, 4096);
+    let body;
+    try { body = JSON.parse(raw.toString('utf8') || '{}'); } catch { throw new HttpError(400, 'invalid_json', 'Body is not valid JSON'); }
+    if (!body || typeof body !== 'object' || Array.isArray(body) || Object.keys(body).some((k) => k !== 'lang')) throw new HttpError(400, 'invalid_body', 'Send {"lang": "en" | "zh"}');
+    const out = await runTrends({ lang: body.lang ?? 'en' }, { rid });
+    sendJson(res, 200, { requestId: rid, ...out });
+  }
 
   async function serveStatic(req, res, urlPath) {
     if (!config.staticDir) return sendJson(res, 404, { error: { code: 'not_found', message: 'Not found' } });
@@ -86,14 +115,7 @@ export function createServer({ config, select: runSelect, budget = null, logger 
   }
 
   async function select(req, res, rid) {
-    const origin = req.headers.origin;
-    // Browsers always send Origin on cross-site POSTs; refusing unknown ones stops other sites
-    // from spending this server's Anthropic credits through a visitor's browser.
-    if (origin && !config.allowedOrigins.has(origin)) throw new HttpError(403, 'origin_not_allowed', 'This origin may not use the API');
-    if (!/^application\/json\b/i.test(req.headers['content-type'] || '')) throw new HttpError(415, 'unsupported_media_type', 'Send application/json');
-    if (budget?.exhausted()) throw new HttpError(503, 'budget_exhausted', "Today's Claude budget for this server is used up. Try again tomorrow or use local selection.");
-    const ip = req.socket.remoteAddress || 'unknown';
-    if (!allow(ip)) throw new HttpError(429, 'rate_limited', 'Too many requests. Wait a minute and try again.');
+    guardPaid(req);
     if (active >= config.maxConcurrent) throw new HttpError(503, 'busy', 'The server is busy. Try again shortly.');
 
     const raw = await readBody(req, config.limits.maxBodyBytes);
@@ -141,11 +163,15 @@ export function createServer({ config, select: runSelect, budget = null, logger 
       if (url.pathname === '/api/health') {
         if (req.method !== 'GET') throw new HttpError(405, 'method_not_allowed', 'Use GET');
         const { maxReferences, maxCandidates, maxImageBytes, maxImageSide } = config.limits;
-        return sendJson(res, 200, { ok: true, judge: true, model: config.model, limits: { maxReferences, maxCandidates, maxImageBytes, maxImageSide } });
+        return sendJson(res, 200, { ok: true, judge: true, trends: !!runTrends, model: config.model, limits: { maxReferences, maxCandidates, maxImageBytes, maxImageSide } });
       }
       if (url.pathname === '/api/select') {
         if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed', 'Use POST');
         return await select(req, res, rid);
+      }
+      if (url.pathname === '/api/trends') {
+        if (req.method !== 'POST') throw new HttpError(405, 'method_not_allowed', 'Use POST');
+        return await trends(req, res, rid);
       }
       if (url.pathname.startsWith('/api/')) throw new HttpError(404, 'not_found', 'Not found');
       if (req.method !== 'GET' && req.method !== 'HEAD') throw new HttpError(405, 'method_not_allowed', 'Method not allowed');

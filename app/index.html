@@ -265,6 +265,24 @@ details.esec:not([open]) > summary::after { content: "+"; }
 .busy { display: inline-flex; gap: 8px; align-items: center; font: 500 12px var(--f-mono); color: var(--muted); }
 .busy::before { content: ""; width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--marker); border-right-color: transparent; animation: spin .7s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.lang select { border: 1px solid var(--line); background: var(--surface); border-radius: 999px; padding: 6px 10px; font-size: 13px; font-weight: 600; }
+.presets { margin-top: 12px; border-top: 1px solid var(--line); padding-top: 10px; }
+.presets > summary { cursor: pointer; font-weight: 600; font-size: 13px; }
+.pgroup { display: grid; gap: 6px; margin-top: 10px; }
+.pchips { display: flex; flex-wrap: wrap; gap: 6px; }
+.pchip { border: 1px solid var(--line); background: var(--surface); border-radius: 999px; padding: 4px 10px; font-size: 12.5px; }
+.pchip:hover { border-color: var(--ink); }
+.pchip[aria-pressed="true"] { background: var(--ink); color: var(--surface); border-color: var(--ink); }
+.pchip .mono { opacity: .7; font-size: 11px; }
+.chip.shotchip { background: var(--marker-soft); border-color: transparent; }
+.trends { display: grid; gap: 8px; margin-top: 8px; }
+.trend { display: flex; gap: 10px; justify-content: space-between; align-items: flex-start; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2); }
+.trend > div { min-width: 0; overflow-wrap: anywhere; }
+.trend a { color: inherit; }
+.err-text { color: var(--bad); }
+.shotbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 16px; }
+.shotbar .note { margin-left: 4px; }
 .ai-banner { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; padding: 14px 16px; border-radius: var(--r); border: 1px solid var(--line); background: var(--surface); margin-bottom: 20px; box-shadow: var(--shadow); }
 .ai-banner > div:first-child, .ai-banner > .spin + div { flex: 1 1 280px; min-width: 0; }
 .ai-banner .note { margin-top: 2px; overflow-wrap: anywhere; }
@@ -288,9 +306,10 @@ details.esec:not([open]) > summary::after { content: "+"; }
 
 <header class="top">
   <div class="wrap">
-    <div class="brand"><i></i>loupe <small>cull · edit · cover</small></div>
+    <div class="brand"><i></i>loupe <small id="brandTag">cull · edit · cover</small></div>
     <nav class="steps" id="steps" aria-label="Workflow"></nav>
-    <a class="btn sm ghost" href="blueprint.html">How it works</a>
+    <label class="lang"><span class="sr-only">Language / 语言</span><select id="langSel" aria-label="Language / 语言"></select></label>
+    <a class="btn sm ghost" href="blueprint.html" id="howLink">How it works</a>
   </div>
 </header>
 

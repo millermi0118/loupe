@@ -107,6 +107,17 @@ test('rate limits per client', async () => {
   } finally { await s.close(); }
 });
 
+test('behind a proxy, the rate limit uses the address the proxy appends', async () => {
+  const s = await start({ env: { RATE_LIMIT_PER_MINUTE: '1', RENDER: 'true' } });
+  try {
+    // each visitor has their own limit even though all arrive from the proxy's address
+    assert.equal((await post(s.base, request(1, 0), { 'X-Forwarded-For': '203.0.113.1' })).status, 200);
+    assert.equal((await post(s.base, request(1, 0), { 'X-Forwarded-For': '203.0.113.2' })).status, 200);
+    // a spoofed first entry doesn't buy a fresh limit: the proxy-appended last entry counts
+    assert.equal((await post(s.base, request(1, 0), { 'X-Forwarded-For': '9.9.9.9, 203.0.113.1' })).status, 429);
+  } finally { await s.close(); }
+});
+
 test('daily budget stops further Claude calls', async () => {
   const budget = dailyBudget(0.000001);
   const s = await start({ budget });

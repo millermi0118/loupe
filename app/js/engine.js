@@ -64,33 +64,55 @@ export function describeProfile(p) {
 /* ---------------- direction ---------------- */
 
 const WORDNUM = { one: 1, two: 2, three: 3, four: 4, five: 5, six: 6, seven: 7, eight: 8, nine: 9, ten: 10, eleven: 11, twelve: 12, fifteen: 15, twenty: 20, dozen: 12 };
+const ZH_NUM = { 一: 1, 两: 2, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10, 十二: 12, 十五: 15, 二十: 20 };
 
+// English and Chinese wording for each vibe. Tags are stable ids; the UI translates them.
 const VIBES = [
-  { tag: 'moody', re: /mood|dark|night|cinematic|grunge|edgy/, adj: { exposure: -0.25, contrast: 0.2, sat: -0.12 }, pref: { meanL: 38 } },
-  { tag: 'bright', re: /bright|airy|light|clean|fresh|summer/, adj: { exposure: 0.25, contrast: -0.08 }, pref: { meanL: 66 } },
-  { tag: 'warm', re: /warm|golden|sunset|cozy|honey/, adj: { warmth: 0.35 }, pref: { meanB: 18 } },
-  { tag: 'cool', re: /cool|blue|icy|winter|teal/, adj: { warmth: -0.35 }, pref: { meanB: -2 } },
-  { tag: 'film', re: /film|vintage|retro|analog|35mm|y2k|disposable/, adj: { fade: 0.35, grain: 0.3, contrast: -0.05 } },
-  { tag: 'vivid', re: /vivid|pop|colou?rful|bold|neon|saturat/, adj: { sat: 0.3, contrast: 0.1 }, pref: { chroma: 30 } },
-  { tag: 'muted', re: /muted|pastel|soft|dreamy|minimal|quiet/, adj: { sat: -0.2, contrast: -0.15, fade: 0.15 }, pref: { chroma: 14 } },
-  { tag: 'b&w', re: /b&w|bw|black and white|black & white|mono|grayscale|greyscale/, adj: { mono: 1, contrast: 0.15 } },
-  { tag: 'candid', re: /candid|natural|laugh|smil|genuine/, pref: { face: 1 } },
-  { tag: 'no closed eyes', re: /closed eyes|blink|eyes open/, pref: { face: 1 } },
+  { tag: 'moody', re: /mood|dark|night|cinematic|grunge|edgy|dark academia|暗调|氛围|电影感|情绪|夜景|暗黑/, adj: { exposure: -0.25, contrast: 0.2, sat: -0.12 }, pref: { meanL: 38 } },
+  { tag: 'bright', re: /bright|airy|light|clean|fresh|summer|clean girl|k-?style|korean|明亮|清新|通透|夏日|干净|韩系|白皙|日系/, adj: { exposure: 0.25, contrast: -0.08 }, pref: { meanL: 66 } },
+  { tag: 'warm', re: /warm|golden|sunset|cozy|honey|maillard|old money|暖|金色|日落|夕阳|美拉德|秋日|老钱/, adj: { warmth: 0.35 }, pref: { meanB: 18 } },
+  { tag: 'cool', re: /cool|blue|icy|winter|teal|冷调|蓝调|冬日|清冷|冷色/, adj: { warmth: -0.35 }, pref: { meanB: -2 } },
+  { tag: 'film', re: /film|vintage|retro|analog|35mm|y2k|disposable|ccd|hk|胶片|复古|港风|千禧|ccd风|怀旧/, adj: { fade: 0.35, grain: 0.3, contrast: -0.05 } },
+  { tag: 'vivid', re: /vivid|pop|colou?rful|bold|neon|saturat|dopamine|鲜艳|霓虹|撞色|多巴胺|高饱和/, adj: { sat: 0.3, contrast: 0.1 }, pref: { chroma: 30 } },
+  { tag: 'muted', re: /muted|pastel|soft|dreamy|minimal|quiet|old money|french|creamy|低饱和|柔和|温柔|奶油|法式|极简|朦胧|老钱/, adj: { sat: -0.2, contrast: -0.15, fade: 0.15 }, pref: { chroma: 14 } },
+  { tag: 'b&w', re: /b&w|bw|black and white|black & white|mono|grayscale|greyscale|黑白/, adj: { mono: 1, contrast: 0.15 } },
+  { tag: 'candid', re: /candid|natural|laugh|smil|genuine|抓拍|自然|大笑|笑容|生活感|松弛/, pref: { face: 1 } },
+  { tag: 'no closed eyes', re: /closed eyes|blink|eyes open|闭眼|睁眼/, pref: { face: 1 } },
+];
+
+// Shot types the creator can ask for; ids match the categories in shots.js and the server.
+const SHOT_WORDS = [
+  { shot: 'close_up', re: /close-?ups?|headshot|face shot|portrait close|特写|大头|怼脸/ },
+  { shot: 'side_profile', re: /side (shot|profile|view)|profile shot|侧脸|侧面|侧颜/ },
+  { shot: 'half_body', re: /half[- ]?body|waist[- ]?up|medium shot|半身/ },
+  { shot: 'full_body', re: /full[- ]?body|head[- ]to[- ]toe|ootd|outfit|全身|穿搭|全身照/ },
+  { shot: 'group', re: /group|friends|besties|couple|合照|合影|闺蜜|情侣|多人/ },
+  { shot: 'scene', re: /scenery|landscape|food|detail shots?|still life|风景|空镜|美食|细节|静物/ },
 ];
 
 export function parseDirection(text) {
   const t = (text || '').toLowerCase();
   let count = null;
-  const m = t.match(/\b(\d{1,2})\b/);
+  // "3 close-ups and 2 full body" means 5, unless a total is given ("6 picks", "6张")
+  const SHOT_RE = '(?:close-?ups?|full[- ]?body|half[- ]?body|side|group|scenery|特写|全身|半身|侧脸|合照|风景)';
+  const perShot = [...t.matchAll(new RegExp(`(\\d{1,2})\\s*(?:x|张|个)?\\s*${SHOT_RE}`, 'g'))].map((x) => +x[1]);
+  const total = t.match(new RegExp(`(\\d{1,2})\\s*(张|个|幅|pics?|photos?|picks?|frames?)(?!\\s*${SHOT_RE})`));
+  const m = total || (perShot.length < 2 && t.match(/\b(\d{1,2})\b/));
   if (m) count = +m[1];
-  else for (const [w, v] of Object.entries(WORDNUM)) if (new RegExp(`\\b${w}\\b`).test(t)) { count = v; break; }
+  else if (perShot.length >= 2) count = perShot.reduce((a, b) => a + b, 0);
+  else {
+    const zh = t.match(/(二十|十五|十二|十|[一两二三四五六七八九])\s*(张|个|幅)/);
+    if (zh) count = ZH_NUM[zh[1]];
+    else for (const [w, v] of Object.entries(WORDNUM)) if (new RegExp(`\\b${w}\\b`).test(t)) { count = v; break; }
+  }
   const vibes = VIBES.filter((v) => v.re.test(t));
   const adj = {}, pref = {};
   vibes.forEach((v) => {
     Object.entries(v.adj || {}).forEach(([k, x]) => (adj[k] = (adj[k] || 0) + x));
     Object.assign(pref, v.pref || {});
   });
-  return { count: count ? Math.max(1, Math.min(40, count)) : null, tags: vibes.map((v) => v.tag), adj, pref };
+  const shots = SHOT_WORDS.filter((w) => w.re.test(t)).map((w) => w.shot);
+  return { count: count ? Math.max(1, Math.min(40, count)) : null, tags: vibes.map((v) => v.tag), shots, adj, pref };
 }
 
 /* ---------------- clustering ---------------- */
@@ -190,6 +212,8 @@ export function scoreShots(shots, profile, dir) {
     if (dir.pref.meanL != null) vibe = (vibe + clamp01(1 - Math.abs(f.meanL - dir.pref.meanL) / 40)) / 2;
     if (dir.pref.meanB != null) vibe = (vibe + clamp01(1 - Math.abs(f.meanB - dir.pref.meanB) / 25)) / 2;
     if (dir.pref.chroma != null) vibe = (vibe + clamp01(1 - Math.abs(f.chroma - dir.pref.chroma) / 25)) / 2;
+    // asked for particular shots (close-ups, full body, ...): frames of those kinds fit the brief better
+    if (dir.shots?.length && s.shot) vibe = (vibe + (dir.shots.includes(s.shot) ? 1 : 0.15)) / 2;
     const face = faceScore(s);
     let tasteLocal = 0.5;
     if (profile?.embs?.length) {

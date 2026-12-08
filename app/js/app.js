@@ -10,6 +10,9 @@ import { ADJUST, defaultAdjust, renderEdit, facePlan, shapeAmounts } from './edi
 import { measureShape, solveShape, toPx, buildOps, forwardPts } from './shape.js';
 import { PLATFORMS, rankCovers, FACTOR_COPY } from './covers.js';
 import { sampleReferences, sampleShoot } from './demo.js';
+import { t, tp, getLang, setLang, LANGS } from './i18n.js';
+import { SHOTS, localShot, shotOf, shotSource } from './shots.js';
+import { ACCEPT, isSupported, expandFile } from './formats.js';
 
 const $ = (s, el = document) => el.querySelector(s);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -21,19 +24,43 @@ const STEPS = [
   { id: 'edit', label: 'Edit' },
   { id: 'cover', label: 'Cover' },
 ];
-const EXAMPLES = ['6 picks, warm golden film vibe, no closed eyes', '10 for a carousel, bright and airy', '3 moody b&w portraits', '8 vivid neon night shots'];
+const EXAMPLES = {
+  en: ['6 picks, warm golden film vibe, no closed eyes', '10 for a carousel, bright and airy', '3 moody b&w portraits', '8 picks: 3 close-ups, 2 full body, candid'],
+  zh: ['选6张，暖色胶片感，不要闭眼', '10张轮播，明亮清新', '3张暗调黑白人像', '选8张：3张特写、2张全身，自然抓拍'],
+};
+const examples = () => EXAMPLES[getLang()] || EXAMPLES.en;
+
+// Brief library: tap to add. Each phrase is written in both languages and parsed by parseDirection().
+const BRIEF_PRESETS = [
+  { group: 'Count', items: [['3 picks', '选3张'], ['6 picks', '选6张'], ['9 picks', '选9张'], ['12 picks', '选12张']] },
+  { group: 'Look', items: [
+    ['warm golden hour', '暖色金调'], ['moody cinematic', '暗调电影感'], ['film / vintage', '胶片复古'], ['bright & airy', '明亮清新'],
+    ['soft pastel', '柔和低饱和'], ['vivid neon', '鲜艳霓虹'], ['black & white', '黑白'], ['clean girl', '干净韩系'],
+    ['old money', '老钱风'], ['Y2K', '千禧Y2K'], ['HK retro', '港风'], ['Japanese film', '日系胶片'],
+    ['French chic', '法式'], ['Maillard tones', '美拉德'], ['dopamine colors', '多巴胺撞色'], ['dark academia', '暗黑学院'],
+  ] },
+  { group: 'Moments', items: [['candid laughs', '自然抓拍大笑'], ['no closed eyes', '不要闭眼'], ['natural smile', '自然笑容'], ['looking away', '看向别处'], ['editorial, serious', '高级冷脸']] },
+  { group: 'Shots', items: [['close-ups', '特写'], ['side profile', '侧脸'], ['half body', '半身'], ['full body', '全身'], ['group shots', '合照'], ['scenery & details', '风景细节']] },
+  { group: 'For', items: [['IG carousel', 'IG轮播'], ['TikTok cover', 'TikTok封面'], ['Xiaohongshu cover', '小红书封面'], ['Douyin cover', '抖音封面'], ['profile picture', '头像']] },
+];
+const SHOT_LABEL = { close_up: 'Close-up', half_body: 'Half body', full_body: 'Full body', side_profile: 'Side profile', group: 'Group', scene: 'Scene' };
+const TAG_LABEL = { moody: 'moody', bright: 'bright', warm: 'warm', cool: 'cool', film: 'film', vivid: 'vivid', muted: 'muted', 'b&w': 'b&w', candid: 'candid', 'no closed eyes': 'no closed eyes' };
 
 const S = {
   step: 'look', refs: [], profile: null, sampleRefs: false, vault: null, booting: true, confirmDelete: false,
   weights: { ...DEFAULT_WEIGHTS }, duels: 0,
-  seen: new Set(), brief: EXAMPLES[0], dir: parseDirection(EXAMPLES[0]), target: 6,
+  seen: new Set(), brief: '', dir: parseDirection(''), target: 6,
   shots: [], scenes: [], picks: [], locked: new Set(), banned: new Set(), inspect: null, sampleShots: false, culled: false,
   adj: {}, active: null, split: 0.5, safe: true, coverChoice: {}, editedCache: {}, busy: null,
   sample: null, sampleImages: null, useClaude: true, judging: null,
   server: null, // backend limits from /api/health, fetched when a cull starts
   selMode: 'local', // 'claude': picks come from Claude's selection; 'local': on-device scoring
   ai: null, // Claude selection run: { state: 'preparing'|'analyzing'|'done'|'failed', ... }
+  shotFilter: null, // Pick step: show only one shot category
+  trends: null, // brief step: { state: 'loading'|'done'|'failed', list, ... }
 };
+S.brief = examples()[0];
+S.dir = parseDirection(S.brief);
 
 const area = (b) => (b[2] - b[0]) * (b[3] - b[1]);
 const mainFaceObj = (faces) => (faces?.length ? faces.reduce((a, b) => (area(b.box) > area(a.box) ? b : a)) : null);
@@ -80,7 +107,7 @@ const canJudge = () => !!claudeRoute();
 /* ---------------- ingest ---------------- */
 
 async function ingest(blob, name, extra = {}) {
-  const exif = /jpe?g$/i.test(blob.type) || /\.jpe?g$/i.test(name) ? await readExif(blob) : {};
+  const exif = extra.exif || (/jpe?g$/i.test(blob.type) || /\.jpe?g$/i.test(name) ? await readExif(blob) : {});
   const bmp = await decode(blob);
   const mid = scaledCanvas(bmp, 480);
   const feat = analyzeCanvas(scaledCanvas(mid, 400));
@@ -98,23 +125,35 @@ async function ingest(blob, name, extra = {}) {
     id: extra.ref ? 'r' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7) : 'p' + ++uid, small, name, blob, feat, faces, faceChecked: faces !== null, skin, shape, shapeChecked: faces !== null, origW, origH, thumb, url: URL.createObjectURL(thumb), exif,
     time: extra.time ?? exif.time ?? null,
     gps: exif.lat != null ? { lat: exif.lat, lon: exif.lon } : null,
+    source: extra.source || null, // { kind: 'heic' } or { kind: 'pdf', page, pages }
   };
 }
 
 async function ingestMany(list, label) {
-  const out = [];
-  const failed = [];
-  for (let i = 0; i < list.length; i++) {
-    setBusy(`${label} ${i + 1}/${list.length}`);
-    try { out.push(await ingest(list[i].blob, list[i].name, list[i])); } catch (e) { failed.push(list[i].name); }
+  const out = [], failed = [];
+  // HEIC and PDF become browser-decodable JPEG frames first (a PDF gives one frame per page)
+  const frames = [];
+  let skippedPages = 0;
+  for (const it of list) {
+    if (!(it.blob instanceof File)) { frames.push(it); continue; }
+    try {
+      const r = await expandFile(it.blob, (what) => setBusy(t('Converting {what}…', { what })));
+      skippedPages += r.skipped;
+      frames.push(...r.frames.map((f) => ({ ...it, ...f })));
+    } catch (e) { failed.push(it.name); }
+  }
+  for (let i = 0; i < frames.length; i++) {
+    setBusy(`${t(label)} ${i + 1}/${frames.length}`);
+    try { out.push(await ingest(frames[i].blob, frames[i].name, frames[i])); } catch (e) { failed.push(frames[i].name); }
   }
   setBusy(null);
-  if (failed.length) toast(`Couldn't read ${failed.length} file${failed.length > 1 ? 's' : ''} (${failed.slice(0, 2).join(', ')}). HEIC needs Safari, or export as JPEG.`);
+  if (failed.length) toast(tp(failed.length, "Couldn't read {n} file ({names}).", "Couldn't read {n} files ({names}).", { names: failed.slice(0, 2).join(', ') }));
+  if (skippedPages) toast(t('PDF: only the first {max} pages were added ({skipped} skipped).', { max: 40, skipped: skippedPages }));
   return out;
 }
 
 function filesFrom(fileList) {
-  return Array.from(fileList).filter((f) => /^image\//.test(f.type) || /\.(jpe?g|png|webp|heic|avif)$/i.test(f.name)).map((f) => ({ blob: f, name: f.name }));
+  return Array.from(fileList).filter(isSupported).map((f) => ({ blob: f, name: f.name }));
 }
 
 /* ---------------- profile ---------------- */
@@ -132,10 +171,10 @@ async function persistRefs(refs) {
   if (!S.vault) return 0;
   let saved = 0;
   for (const r of refs) {
-    setBusy(`Saving to your profile ${saved + 1}/${refs.length}`);
+    setBusy(t('Saving to your profile {i}/{n}', { i: saved + 1, n: refs.length }));
     try { await S.vault.putRef(serializeRef(r)); r.stored = true; saved++; }
     catch (e) {
-      toast(e?.code === 'quota_exceeded' ? `Profile storage is full. ${saved} of ${refs.length} new photos were saved.` : `Couldn't save ${r.name} to your profile.`);
+      toast(e?.code === 'quota_exceeded' ? t('Profile storage is full. {saved} of {n} new photos were saved.', { saved, n: refs.length }) : t("Couldn't save {name} to your profile.", { name: r.name }));
       break;
     }
   }
@@ -151,6 +190,9 @@ function cull() {
   S.locked = new Set(); S.banned = new Set(); S.seen = new Set();
   S.scenes = clusterScenes(S.shots);
   findBursts(S.scenes);
+  S.shots.forEach((x) => (x.shotLocal = localShot(x)));
+  refreshShots();
+  S.shotFilter = null;
   rescore();
   S.inspect = S.picks[0]?.id || null;
   S.culled = true;
@@ -171,6 +213,9 @@ function startCull() {
   if (S.selMode === 'claude') runClaudeSelection();
   else if (route === 'artifact' && S.useClaude) judgeWithClaude();
 }
+
+// Claude's shot category when it has one, the on-device estimate otherwise (used by scoring and filters).
+function refreshShots() { for (const x of S.shots) x.shot = shotOf(x); }
 
 function rescore() {
   scoreShots(S.shots, S.profile, S.dir);
@@ -212,10 +257,10 @@ const isPicked = (s) => S.picks.some((p) => p.id === s.id);
 /* ---------------- UI helpers ---------------- */
 
 function toast(msg) {
-  const t = document.createElement('div');
-  t.className = 'toast'; t.textContent = msg; t.setAttribute('role', 'status');
-  document.body.appendChild(t);
-  setTimeout(() => t.remove(), 3200);
+  const el = document.createElement('div');
+  el.className = 'toast'; el.textContent = msg; el.setAttribute('role', 'status');
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), 3200);
 }
 
 function setBusy(msg) {
@@ -227,8 +272,8 @@ function setBusy(msg) {
 async function saveFile(name, data) {
   const dl = await downloadsP;
   if (dl) {
-    try { await dl.save({ filename: name, data }); toast(`Saved ${name}`); }
-    catch (e) { if (e?.code !== 'declined') toast(`Couldn't save ${name}: ${e?.message || e?.code}`); }
+    try { await dl.save({ filename: name, data }); toast(t('Saved {name}', { name })); }
+    catch (e) { if (e?.code !== 'declined') toast(t("Couldn't save {name}: {err}", { name, err: e?.message || e?.code })); }
     return;
   }
   const a = document.createElement('a');
@@ -238,8 +283,9 @@ async function saveFile(name, data) {
   setTimeout(() => URL.revokeObjectURL(a.href), 4000);
 }
 
-const fmtTime = (t) => (t ? new Date(t).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : 'no timestamp');
-const fmtClock = (t) => (t ? new Date(t).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '--:--');
+const locale = () => (getLang() === 'zh' ? 'zh-CN' : undefined);
+const fmtTime = (x) => (x ? new Date(x).toLocaleString(locale(), { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : t('no timestamp'));
+const fmtClock = (x) => (x ? new Date(x).toLocaleTimeString(locale(), { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '--:--');
 const pct = (v) => Math.round(v * 100);
 const LOOP = '<svg class="loop" viewBox="0 0 150 200" preserveAspectRatio="none" aria-hidden="true"><path d="M78 7 C 128 4, 146 46, 144 100 C 142 158, 118 195, 72 193 C 24 191, 6 150, 7 98 C 8 46, 32 9, 92 12"/></svg>';
 
@@ -265,7 +311,29 @@ function renderSteps() {
   const idx = STEPS.findIndex((s) => s.id === S.step);
   $('#steps').innerHTML = STEPS.map((s, i) => `
     <button class="step ${i < idx ? 'done' : ''}" data-go="${s.id}" ${S.step === s.id ? 'aria-current="step"' : ''} ${canGo(s.id) ? '' : 'disabled'}>
-      <b>${i + 1}</b><span>${s.label}</span></button>`).join('');
+      <b>${i + 1}</b><span>${t(s.label)}</span></button>`).join('');
+  renderChrome();
+}
+
+// Header bits outside #app: language switcher, "How it works" link text.
+function renderChrome() {
+  const sel = $('#langSel');
+  if (sel && !sel.dataset.wired) {
+    sel.innerHTML = LANGS.map((l) => `<option value="${l.id}">${l.label}</option>`).join('');
+    sel.addEventListener('change', () => {
+      const before = examples();
+      setLang(sel.value);
+      if (before.includes(S.brief)) { S.brief = examples()[0]; if (!S.culled) S.dir = parseDirection(S.brief); }
+      S.trends = null;
+      render();
+    });
+    sel.dataset.wired = '1';
+  }
+  if (sel) sel.value = getLang();
+  const how = $('#howLink');
+  if (how) how.textContent = t('How it works');
+  const tag = $('#brandTag');
+  if (tag) tag.textContent = t('cull · edit · cover');
 }
 
 function go(id) {
@@ -284,12 +352,12 @@ function render() {
 function weightsHTML(w) {
   const max = Math.max(...Object.values(w));
   return `<div class="wts">${FEATURES.map((f) => `
-    <div class="wt"><span>${f.label}</span><div class="bar"><i style="width:${(w[f.key] / max) * 100}%"></i></div><span class="mono">${w[f.key].toFixed(2)}</span></div>`).join('')}</div>`;
+    <div class="wt"><span>${t(f.label)}</span><div class="bar"><i style="width:${(w[f.key] / max) * 100}%"></i></div><span class="mono">${w[f.key].toFixed(2)}</span></div>`).join('')}</div>`;
 }
 
 function curveSVG(q) {
   const pts = q.map((v, i) => `${(i / 16) * 200},${100 - v}`).join(' ');
-  return `<svg class="curve" viewBox="-4 -4 208 108" role="img" aria-label="Where your tones sit, from shadows to highlights">
+  return `<svg class="curve" viewBox="-4 -4 208 108" role="img" aria-label="${t('Where your tones sit, from shadows to highlights')}">
     <rect x="0" y="0" width="200" height="100" fill="var(--surface-2)" rx="6"/>
     ${[25, 50, 75].map((y) => `<line x1="0" x2="200" y1="${y}" y2="${y}" stroke="var(--line)" stroke-width=".6"/>`).join('')}
     <line x1="0" y1="100" x2="200" y2="0" stroke="var(--muted)" stroke-dasharray="3 3" stroke-width=".8"/>
@@ -308,58 +376,58 @@ function renderLook(app) {
   <section class="view">
     <div class="head">
       <div>
-        <div class="eyebrow">Step 1 · Style profile</div>
-        <h1>Teach Loupe <em>your look</em></h1>
-        <p class="lede">Drop photos you've already edited and posted. Loupe learns your tones, color, contrast and framing, and uses them to pick and edit every new shoot. More photos make a sharper profile.</p>
+        <div class="eyebrow">${t('Step 1 · Style profile')}</div>
+        <h1>${t('Teach Loupe <em>your look</em>')}</h1>
+        <p class="lede">${t("Drop photos you've already edited and posted. Loupe learns your tones, color, contrast and framing, and uses them to pick and edit every new shoot. More photos make a sharper profile.")}</p>
       </div>
       <div class="row"><span id="busy" class="busy" hidden></span>
-        <button class="btn primary" data-go="brief">Next: new shoot →</button></div>
+        <button class="btn primary" data-go="brief">${t('Next: new shoot →')}</button></div>
     </div>
     <div class="grid2">
       <div class="panel">
         <label class="drop" id="refDrop" tabindex="0">
-          <input type="file" accept="image/*" multiple>
-          <strong>${S.refs.length && !S.sampleRefs ? 'Add more past edits' : 'Drop your past edits'}</strong>
-          <span>JPEG, PNG or WebP · 20+ photos recommended · upload once, Loupe keeps your profile</span>
+          <input type="file" accept="${ACCEPT}" multiple>
+          <strong>${S.refs.length && !S.sampleRefs ? t('Add more past edits') : t('Drop your past edits')}</strong>
+          <span>${t('JPEG, PNG, WebP, HEIC or PDF · 20+ photos recommended · upload once, Loupe keeps your profile')}</span>
         </label>
         ${savedLine()}
         ${S.refs.length ? `<div class="row" style="justify-content:space-between;margin-top:16px">
-            <span class="eyebrow">${S.refs.length} reference photo${S.refs.length > 1 ? 's' : ''} ${S.sampleRefs ? '<span class="sample-flag">SAMPLE</span>' : ''}</span>
-            ${S.sampleRefs ? '' : S.confirmDelete ? `<span class="row"><span class="note">Delete all ${S.refs.length} photos from your profile? This can't be undone.</span>
-                <button class="btn sm hot" data-act="deleteProfile">Delete</button><button class="btn sm" data-act="keepProfile">Keep</button></span>`
-              : '<button class="btn sm ghost" data-act="askDelete">Delete profile</button>'}</div>
+            <span class="eyebrow">${tp(S.refs.length, '{n} reference photo', '{n} reference photos')} ${S.sampleRefs ? `<span class="sample-flag">${t('SAMPLE')}</span>` : ''}</span>
+            ${S.sampleRefs ? '' : S.confirmDelete ? `<span class="row"><span class="note">${t("Delete all {n} photos from your profile? This can't be undone.", { n: S.refs.length })}</span>
+                <button class="btn sm hot" data-act="deleteProfile">${t('Delete')}</button><button class="btn sm" data-act="keepProfile">${t('Keep')}</button></span>`
+              : `<button class="btn sm ghost" data-act="askDelete">${t('Delete profile')}</button>`}</div>
           <div class="mosaic">${S.refs.map((r) => `<figure><img src="${r.url}" alt="${esc(r.name)}" loading="lazy">
-            ${S.sampleRefs ? '' : `<button class="rm" data-act="removeRef" data-id="${r.id}" aria-label="Remove ${esc(r.name)} from your profile">×</button>`}</figure>`).join('')}</div>`
-          : `<div class="row" style="margin-top:14px"><button class="btn" data-act="sampleRefs">Use a sample profile</button></div>`}
+            ${S.sampleRefs ? '' : `<button class="rm" data-act="removeRef" data-id="${r.id}" aria-label="${esc(t('Remove {name} from your profile', { name: r.name }))}">×</button>`}</figure>`).join('')}</div>`
+          : `<div class="row" style="margin-top:14px"><button class="btn" data-act="sampleRefs">${t('Use a sample profile')}</button></div>`}
       </div>
       <aside class="side">
         <div class="panel stack">
-          <div class="row" style="justify-content:space-between"><h2>Your profile</h2><span class="chip ${n ? 'hot' : ''}">${st.tier}</span></div>
-          <div class="meter" aria-label="Profile strength"><i style="width:${pct(st.value)}%"></i></div>
-          <div class="note mono">${n} photo${n === 1 ? '' : 's'} · ${pct(st.value)}% confident</div>
+          <div class="row" style="justify-content:space-between"><h2>${t('Your profile')}</h2><span class="chip ${n ? 'hot' : ''}">${t(st.tier)}</span></div>
+          <div class="meter" aria-label="${t('Profile strength')}"><i style="width:${pct(st.value)}%"></i></div>
+          <div class="note mono">${tp(n, '{n} photo · {pct}% confident', '{n} photos · {pct}% confident', { pct: pct(st.value) })}</div>
           ${p ? `
-            <div class="stack" style="gap:8px"><div class="eyebrow">Face look · used by Match my look</div>
+            <div class="stack" style="gap:8px"><div class="eyebrow">${t('Face look · used by Match my look')}</div>
               ${p.face?.n ? `<div class="row"><i style="width:36px;height:36px;border-radius:50%;border:1px solid var(--line);background:rgb(${labToRgb(p.face.L, p.face.a, p.face.b).map((v) => v | 0).join(',')})"></i>
-                <div class="note">${p.face.tex < 0.8 ? 'Heavily smoothed skin' : p.face.tex < 1.6 ? 'Smoothed skin' : 'Natural skin texture'} · ${p.face.b > 18 ? 'warm' : p.face.b < 10 ? 'cool' : 'neutral'} tone · learned from ${p.face.n} photo${p.face.n > 1 ? 's' : ''} with a face</div></div>`
-              : '<p class="note">No faces found in your past edits yet. Match my look needs a few photos where your face is clearly visible.</p>'}
+                <div class="note">${t(p.face.tex < 0.8 ? 'Heavily smoothed skin' : p.face.tex < 1.6 ? 'Smoothed skin' : 'Natural skin texture')} · ${t(p.face.b > 18 ? 'warm tone' : p.face.b < 10 ? 'cool tone' : 'neutral tone')} · ${tp(p.face.n, 'learned from {n} photo with a face', 'learned from {n} photos with a face')}</div></div>`
+              : `<p class="note">${t('No faces found in your past edits yet. Match my look needs a few photos where your face is clearly visible.')}</p>`}
               ${p.face?.shape ? proportionsHTML(p.face.shape) : ''}</div>
-            <div class="eyebrow">Overall style · used for picking</div>
+            <div class="eyebrow">${t('Overall style · used for picking')}</div>
             <div class="swatches">${p.palette.map((c) => `<i style="background:rgb(${c[0] | 0},${c[1] | 0},${c[2] | 0})"></i>`).join('')}</div>
-            <div class="chips">${describeProfile(p).map((t) => `<span class="chip">${t}</span>`).join('')}</div>
-            <div><div class="eyebrow" style="margin-bottom:6px">Tone curve</div>${curveSVG(p.q)}
-              <div class="note">Pink is where your tones sit, dashed is a straight scan. Raised left end = lifted blacks.</div></div>
+            <div class="chips">${describeProfile(p).map((x) => `<span class="chip">${t(x)}</span>`).join('')}</div>
+            <div><div class="eyebrow" style="margin-bottom:6px">${t('Tone curve')}</div>${curveSVG(p.q)}
+              <div class="note">${t('Pink is where your tones sit, dashed is a straight scan. Raised left end = lifted blacks.')}</div></div>
             <dl class="kv mono">
-              <dt>Brightness</dt><dd>L* ${p.meanL.toFixed(0)}</dd>
-              <dt>Contrast</dt><dd>σ ${p.stdL.toFixed(1)}</dd>
-              <dt>Warmth</dt><dd>b* ${p.meanB >= 0 ? '+' : ''}${p.meanB.toFixed(1)}</dd>
-              <dt>Saturation</dt><dd>C* ${p.chroma.toFixed(1)}</dd>
-            </dl>` : '<p class="note">Add photos to see your palette, tone curve and color stats.</p>'}
+              <dt>${t('Brightness')}</dt><dd>L* ${p.meanL.toFixed(0)}</dd>
+              <dt>${t('Contrast')}</dt><dd>σ ${p.stdL.toFixed(1)}</dd>
+              <dt>${t('Warmth')}</dt><dd>b* ${p.meanB >= 0 ? '+' : ''}${p.meanB.toFixed(1)}</dd>
+              <dt>${t('Saturation')}</dt><dd>C* ${p.chroma.toFixed(1)}</dd>
+            </dl>` : `<p class="note">${t('Add photos to see your palette, tone curve and color stats.')}</p>`}
         </div>
         <div class="panel stack">
-          <div class="row" style="justify-content:space-between"><h2>Taste model</h2><span class="note mono">${S.duels} comparisons</span></div>
+          <div class="row" style="justify-content:space-between"><h2>${t('Taste model')}</h2><span class="note mono">${tp(S.duels, '{n} comparison', '{n} comparisons')}</span></div>
           ${weightsHTML(S.weights)}
-          <p class="note">What Loupe weighs when picking. It retrains every time you play This or That on the Pick step.</p>
-          ${S.duels ? '<button class="btn sm ghost" data-act="resetTaste">Reset taste</button>' : ''}
+          <p class="note">${t('What Loupe weighs when picking. It retrains every time you play This or That on the Pick step.')}</p>
+          ${S.duels ? `<button class="btn sm ghost" data-act="resetTaste">${t('Reset taste')}</button>` : ''}
         </div>
       </aside>
     </div>
@@ -368,14 +436,14 @@ function renderLook(app) {
     if (!files.length) return;
     if (S.sampleRefs) { S.refs = []; S.sampleRefs = false; }
     const room = MAX_REFS - S.refs.length;
-    if (room <= 0) { toast(`Your profile already holds ${MAX_REFS} photos. Remove some to add new ones.`); return; }
-    if (files.length > room) toast(`Only the first ${room} photos fit (a profile holds ${MAX_REFS}).`);
+    if (room <= 0) { toast(t('Your profile already holds {max} photos. Remove some to add new ones.', { max: MAX_REFS })); return; }
+    if (files.length > room) toast(t('Only the first {room} photos fit (a profile holds {max}).', { room, max: MAX_REFS }));
     const added = await ingestMany(files.slice(0, room).map((f) => ({ ...f, ref: true })), 'Reading');
     S.refs.push(...added);
     rebuildProfile();
     render();
     const saved = await persistRefs(added);
-    if (saved) toast(`Saved ${saved} photo${saved > 1 ? 's' : ''} to your profile. ${S.vault.kind === 'account' ? "It'll be here next time, on any device." : "It'll be here next time you open Loupe in this browser."}`);
+    if (saved) toast(`${tp(saved, 'Saved {n} photo to your profile.', 'Saved {n} photos to your profile.')} ${t(S.vault.kind === 'account' ? "It'll be here next time, on any device." : "It'll be here next time you open Loupe in this browser.")}`);
     if (S.culled) rescore();
     render();
   });
@@ -383,63 +451,74 @@ function renderLook(app) {
 }
 
 function savedLine() {
-  if (S.booting) return '<p class="note" style="margin-top:14px">Loading your saved profile…</p>';
-  if (S.sampleRefs) return '<p class="note" style="margin-top:14px">This is a sample profile and isn\'t saved. Drop your own past edits to replace it. You only need to do this once.</p>';
+  const line = (x) => `<p class="note" style="margin-top:14px">${x}</p>`;
+  if (S.booting) return line(t('Loading your saved profile…'));
+  if (S.sampleRefs) return line(t("This is a sample profile and isn't saved. Drop your own past edits to replace it. You only need to do this once."));
   if (!S.refs.length) return '';
-  if (!S.vault) return '<p class="note" style="margin-top:14px">This browser blocks storage, so the profile lasts until you close the page.</p>';
-  return `<p class="note" style="margin-top:14px">✓ Saved ${S.vault.kind === 'account' ? 'to your account. It loads automatically next time, on any device' : 'in this browser. It loads automatically next time'}. Only small thumbnails and measurements are kept, never the original files.</p>`;
+  if (!S.vault) return line(t('This browser blocks storage, so the profile lasts until you close the page.'));
+  return line(t(S.vault.kind === 'account'
+    ? '✓ Saved to your account. It loads automatically next time, on any device. Only small thumbnails and measurements are kept, never the original files.'
+    : '✓ Saved in this browser. It loads automatically next time. Only small thumbnails and measurements are kept, never the original files.'));
 }
 
 /* ---- step 2: brief + upload ---- */
 
 function renderBrief(app) {
   const d = parseDirection(S.brief);
+  const lang = getLang();
   app.innerHTML = `
   <section class="view">
     <div class="head">
       <div>
-        <div class="eyebrow">Step 2 · Brief + upload</div>
-        ${S.profile && !S.sampleRefs ? `<div class="row" style="margin-bottom:10px"><span class="chip hot">✓ Your profile · ${S.profile.n} photos${S.vault ? ' · saved' : ''}</span><button class="btn sm ghost" data-go="look">Edit profile</button></div>` : ''}
-        <h1>Drop the <em>whole shoot</em></h1>
-        <p class="lede">Tell Loupe how many photos you want and the vibe. It groups the shoot into scenes by capture time and location, collapses bursts, and ranks every frame.</p>
+        <div class="eyebrow">${t('Step 2 · Brief + upload')}</div>
+        ${S.profile && !S.sampleRefs ? `<div class="row" style="margin-bottom:10px"><span class="chip hot">${t('✓ Your profile · {n} photos', { n: S.profile.n })}${S.vault ? ' · ' + t('saved') : ''}</span><button class="btn sm ghost" data-go="look">${t('Edit profile')}</button></div>` : ''}
+        <h1>${t('Drop the <em>whole shoot</em>')}</h1>
+        <p class="lede">${t('Tell Loupe how many photos you want and the vibe. It groups the shoot into scenes by capture time and location, collapses bursts, and ranks every frame.')}</p>
       </div>
       <div class="row"><span id="busy" class="busy" hidden></span>
-        <button class="btn hot" data-act="cull" ${S.shots.length ? '' : 'disabled'}>Cull ${S.shots.length || ''} frames →</button></div>
+        <button class="btn hot" data-act="cull" ${S.shots.length ? '' : 'disabled'}>${S.shots.length ? t('Cull {n} frames →', { n: S.shots.length }) : t('Cull frames →')}</button></div>
     </div>
     <div class="grid2">
       <div class="stack">
         <div class="panel brief">
-          <label class="eyebrow" for="briefText">The brief</label>
-          <textarea id="briefText" style="margin-top:8px" placeholder="e.g. 8 pics, warm film vibe, no closed eyes">${esc(S.brief)}</textarea>
-          <div class="examples">${EXAMPLES.map((e) => `<button data-example="${esc(e)}">${esc(e)}</button>`).join('')}</div>
+          <label class="eyebrow" for="briefText">${t('The brief')}</label>
+          <textarea id="briefText" style="margin-top:8px" placeholder="${esc(t('e.g. 8 pics, warm film vibe, no closed eyes'))}">${esc(S.brief)}</textarea>
+          <div class="examples">${examples().map((e) => `<button data-example="${esc(e)}">${esc(e)}</button>`).join('')}</div>
           <div class="row" style="margin-top:14px" id="parsed">${parsedChips(d)}</div>
+          <details class="presets" ${S.presetsOpen ? 'open' : ''}><summary>${t('More descriptions')}</summary>
+            ${BRIEF_PRESETS.map((g) => `<div class="pgroup"><span class="eyebrow">${t(g.group)}</span><div class="pchips">${g.items.map(([en, zh]) => {
+              const phrase = lang === 'zh' ? zh : en;
+              return `<button class="pchip" data-preset="${esc(phrase)}">${esc(phrase)}</button>`;
+            }).join('')}</div></div>`).join('')}
+          </details>
+          ${trendsHTML()}
         </div>
         <div class="panel">
           <label class="drop" id="shotDrop" tabindex="0">
-            <input type="file" accept="image/*" multiple>
-            <strong>Drop the shoot</strong>
-            <span>Straight off the camera or phone. Original JPEGs keep the capture times Loupe uses to find scenes.</span>
+            <input type="file" accept="${ACCEPT}" multiple>
+            <strong>${t('Drop the shoot')}</strong>
+            <span>${t('Straight off the camera or phone: JPEG, HEIC, PNG, WebP, or a PDF of proofs (one frame per page). Original files keep the capture times Loupe uses to find scenes.')}</span>
           </label>
           ${S.shots.length ? `<div class="row" style="justify-content:space-between;margin-top:16px">
-              <span class="eyebrow">${S.shots.length} frames loaded ${S.sampleShots ? '<span class="sample-flag">SAMPLE</span>' : ''}</span>
-              <button class="btn sm ghost" data-act="clearShots">Clear</button></div>
-            <div class="mosaic">${S.shots.map((s) => `<img src="${s.url}" alt="${esc(s.name)}" loading="lazy">`).join('')}</div>`
-            : `<div class="row" style="margin-top:14px"><button class="btn" data-act="sampleShoot">Load the 16-frame sample shoot</button></div>`}
+              <span class="eyebrow">${tp(S.shots.length, '{n} frame loaded', '{n} frames loaded')} ${S.sampleShots ? `<span class="sample-flag">${t('SAMPLE')}</span>` : ''}</span>
+              <button class="btn sm ghost" data-act="clearShots">${t('Clear')}</button></div>
+            <div class="mosaic">${S.shots.map((x) => `<img src="${x.url}" alt="${esc(x.name)}" loading="lazy">`).join('')}</div>`
+            : `<div class="row" style="margin-top:14px"><button class="btn" data-act="sampleShoot">${t('Load the 16-frame sample shoot')}</button></div>`}
         </div>
       </div>
       <aside class="side">
         <div class="panel stack">
-          ${claudeRoute() === 'server' ? `<label class="row" style="font-weight:600"><input type="checkbox" id="useClaude" ${S.useClaude ? 'checked' : ''}> Let Claude choose the picks</label>
-            <p class="note">Loupe checks the shoot on your device first, then sends small previews (480px JPEGs, no originals, no location) of up to ${S.server?.maxCandidates || 40} frames and 3 of your past edits to the Loupe server, which asks Claude to look at every frame and choose. Each run uses Anthropic API credits.</p>`
-          : claudeRoute() === 'artifact' ? `<label class="row" style="font-weight:600"><input type="checkbox" id="useClaude" ${S.useClaude ? 'checked' : ''}> Let Claude judge faces and your taste</label>
-            <p class="note">Claude sees small thumbnails of the shoot next to 3 of your past edits and rates each frame on how likely you'd post it, plus eyes, expression and angle. It asks permission the first time.</p>`
-          : '<p class="note"><b>Claude isn\'t connected on this page</b>, so picks use on-device scoring: similarity to your past posts plus sharpness, exposure, faces and framing.</p>'}
-          <h2>What happens next</h2>
+          ${claudeRoute() === 'server' ? `<label class="row" style="font-weight:600"><input type="checkbox" id="useClaude" ${S.useClaude ? 'checked' : ''}> ${t('Let Claude choose the picks')}</label>
+            <p class="note">${t('Loupe checks the shoot on your device first, then sends small previews (480px JPEGs, no originals, no location) of up to {max} frames and 3 of your past edits to the Loupe server, which asks Claude to look at every frame and choose. Each run uses Anthropic API credits.', { max: S.server?.maxCandidates || 40 })}</p>`
+          : claudeRoute() === 'artifact' ? `<label class="row" style="font-weight:600"><input type="checkbox" id="useClaude" ${S.useClaude ? 'checked' : ''}> ${t('Let Claude judge faces and your taste')}</label>
+            <p class="note">${t("Claude sees small thumbnails of the shoot next to 3 of your past edits and rates each frame on how likely you'd post it, plus eyes, expression and angle. It asks permission the first time.")}</p>`
+          : `<p class="note"><b>${t("Claude isn't connected on this page")}</b>, ${t('so picks use on-device scoring: similarity to your past posts plus sharpness, exposure, faces and framing.')}</p>`}
+          <h2>${t('What happens next')}</h2>
           <dl class="kv">
-            <dt class="mono">1</dt><dd style="text-align:left">Cluster by capture time and GPS into scenes</dd>
-            <dt class="mono">2</dt><dd style="text-align:left">Embed every frame and merge near-duplicates into bursts</dd>
-            <dt class="mono">3</dt><dd style="text-align:left">Score your taste, faces, sharpness, exposure, framing and color, weighted by what you've taught Loupe</dd>
-            <dt class="mono">4</dt><dd style="text-align:left">Keep the best of each burst, then pick a varied set across scenes</dd>
+            <dt class="mono">1</dt><dd style="text-align:left">${t('Cluster by capture time and GPS into scenes')}</dd>
+            <dt class="mono">2</dt><dd style="text-align:left">${t('Merge near-duplicates into bursts and sort shots: close-up, half body, full body, side profile, group, scene')}</dd>
+            <dt class="mono">3</dt><dd style="text-align:left">${t('Check sharpness, exposure, eyes and faces on your device')}</dd>
+            <dt class="mono">4</dt><dd style="text-align:left">${claudeRoute() === 'server' ? t('Claude looks at every frame and chooses, following your brief') : t("Score your taste, faces, sharpness, exposure, framing and color, weighted by what you've taught Loupe")}</dd>
           </dl>
         </div>
       </aside>
@@ -448,6 +527,7 @@ function renderBrief(app) {
   $('#useClaude')?.addEventListener('change', (e) => (S.useClaude = e.target.checked));
   const ta = $('#briefText');
   ta.addEventListener('input', () => { S.brief = ta.value; $('#parsed').innerHTML = parsedChips(parseDirection(S.brief)); });
+  app.querySelector('.presets')?.addEventListener('toggle', (e) => (S.presetsOpen = e.target.open));
   wireDrop($('#shotDrop'), async (files) => {
     if (!files.length) return;
     if (S.sampleShots) { S.shots = []; S.sampleShots = false; }
@@ -458,63 +538,126 @@ function renderBrief(app) {
   setBusy(S.busy);
 }
 
+// Adds a preset phrase to the brief; a count preset replaces any count already there.
+function addToBrief(phrase) {
+  let b = S.brief.trim();
+  if (/^(\d+ picks|选\d+张)$/.test(phrase)) b = b.replace(/\b\d{1,2}\s*(picks?|pics?|photos?)\b|选?\d{1,2}张/gi, '').replace(/^[\s,，、:：]+|[\s,，、]+$/g, '');
+  const sep = getLang() === 'zh' ? '，' : ', ';
+  S.brief = b ? (/^(\d+ picks|选\d+张)$/.test(phrase) ? phrase + sep + b : b + sep + phrase) : phrase;
+}
+
 function parsedChips(d) {
-  return `<span class="chip hot">${d.count ? `${d.count} picks` : '6 picks (default)'}</span>` +
-    (d.tags.length ? d.tags.map((t) => `<span class="chip">${esc(t)}</span>`).join('') : '<span class="note">Add a vibe like warm, moody, film, bright, vivid or b&w.</span>');
+  return `<span class="chip hot">${d.count ? tp(d.count, '{n} pick', '{n} picks') : t('6 picks (default)')}</span>` +
+    d.tags.map((x) => `<span class="chip">${esc(t(TAG_LABEL[x] || x))}</span>`).join('') +
+    (d.shots || []).map((x) => `<span class="chip shotchip">${esc(t(SHOT_LABEL[x]))}</span>`).join('') +
+    (d.tags.length || d.shots?.length ? '' : `<span class="note">${t('Add a vibe like warm, moody, film, bright, vivid or b&w, or a shot like close-ups or full body.')}</span>`);
+}
+
+/* ---- what's trending: Claude searches the web through our API (or, in the artifact, its own Claude) ---- */
+
+function trendsHTML() {
+  const route = claudeRoute();
+  if (!route) return '';
+  const tr = S.trends;
+  const head = `<div class="row" style="justify-content:space-between;margin-top:12px">
+    <span class="eyebrow">${t("What's trending")}</span>
+    ${tr?.state === 'loading' ? `<span class="busy">${t('Claude is looking…')}</span>`
+      : `<button class="btn sm" data-act="trends">✨ ${t(tr?.state === 'done' ? 'Refresh ideas' : 'Suggest trending briefs')}</button>`}</div>`;
+  if (!tr) return head + `<p class="note">${t(route === 'server' ? 'Claude searches the web for photo styles trending on Instagram, TikTok, Xiaohongshu and Douyin and turns them into briefs. Uses Anthropic API credits; results are cached for a few hours.' : "Claude suggests trending briefs from what it knows (no live web search here).")}</p>`;
+  if (tr.state === 'loading') return head;
+  if (tr.state === 'failed') return head + `<p class="note err-text">${t('Couldn\'t get trends: {msg}', { msg: esc(tr.message) })}</p>`;
+  return head + `<div class="trends">${tr.list.map((x, i) => `
+    <div class="trend"><div><b>${esc(x.title)}</b>${x.platforms?.length ? ` <span class="mono note">${x.platforms.map((p) => ({ ig: 'IG', tt: 'TikTok', xhs: t('Xiaohongshu'), dy: t('Douyin') }[p])).join(' · ')}</span>` : ''}
+      <div class="note">${esc(x.why || '')}</div><div class="mono" style="font-size:12px;margin-top:2px">“${esc(x.brief)}”</div>
+      ${x.sources?.length ? `<div class="note">${x.sources.map((u, j) => `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${t('source')} ${j + 1}</a>`).join(' · ')}</div>` : ''}</div>
+      <button class="btn sm" data-trend="${i}">${t('Use')}</button></div>`).join('')}</div>
+    <p class="note mono">${tr.live ? t('Live web search') : t('From Claude\'s knowledge, not live data')}${tr.cached ? ' · ' + t('cached') : ''}${tr.costUsd != null ? ' · ' + t('est. {cost}', { cost: fmtUsd(tr.costUsd) }) : ''}</p>`;
+}
+
+async function loadTrends() {
+  const route = claudeRoute();
+  if (!route || S.trends?.state === 'loading') return;
+  S.trends = { state: 'loading' };
+  render();
+  try {
+    if (route === 'server') {
+      const r = await fetch(apiUrl('/api/trends'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ lang: getLang() }), signal: AbortSignal.timeout(180000) });
+      if (!r.ok) throw await apiError(r);
+      const out = await r.json();
+      S.trends = { state: 'done', list: out.trends || [], live: true, cached: out.cached, costUsd: out.cached ? null : out.costUsd };
+    } else {
+      const res = await S.sample.json(`List 6 photo styles and poses that are popular with creators on Instagram, TikTok, Xiaohongshu and Douyin. For each give title (max 5 words), brief (a culling brief for a photo app, max 14 words, with a photo count, the look and the kind of shot) and why (max 20 words). Write them in ${getLang() === 'zh' ? 'Simplified Chinese' : 'English'}. Output only a JSON array of {"title","brief","why"}.`, { modelTier: 'default' });
+      S.trends = { state: 'done', list: (Array.isArray(res) ? res : []).slice(0, 8).map((x) => ({ title: String(x.title || '').slice(0, 60), brief: String(x.brief || '').slice(0, 160), why: String(x.why || '').slice(0, 200) })).filter((x) => x.title && x.brief), live: false };
+    }
+    if (!S.trends.list.length) S.trends = { state: 'failed', message: t('no usable ideas came back') };
+  } catch (e) {
+    S.trends = { state: 'failed', message: e?.name === 'TimeoutError' ? t('the Loupe server took too long to answer') : e instanceof TypeError ? t("couldn't reach the Loupe server") : e?.message || String(e) };
+  }
+  if (S.step === 'brief') render();
 }
 
 /* ---- step 3: pick ---- */
 
 function renderPick(app) {
-  const bursts = new Set(S.shots.filter((s) => s.burstSize > 1).map((s) => s.burst)).size;
-  const dups = S.shots.filter((s) => s.dupOf).length;
+  const bursts = new Set(S.shots.filter((x) => x.burstSize > 1).map((x) => x.burst)).size;
+  const dups = S.shots.filter((x) => x.dupOf).length;
   const ins = byId(S.inspect);
+  const counts = {};
+  for (const x of S.shots) if (x.shot) counts[x.shot] = (counts[x.shot] || 0) + 1;
+  const visible = (x) => !S.shotFilter || x.shot === S.shotFilter;
   app.innerHTML = `
   <section class="view">
     <div class="head">
       <div>
-        <div class="eyebrow">Step 3 · Contact sheet ${S.sampleShots ? '<span class="sample-flag">SAMPLE SHOOT</span>' : ''}</div>
-        <h1><em>${S.picks.length}</em> picks from ${S.shots.length} frames</h1>
-        <p class="lede">${S.scenes.length} scene${S.scenes.length > 1 ? 's' : ''} · ${bursts} burst${bursts === 1 ? '' : 's'} collapsed (${dups} near-duplicates set aside). Circled frames are picks. Tap a frame to see why. Tap ＋ / ✓ to override, and Loupe learns from every change.</p>
+        <div class="eyebrow">${t('Step 3 · Contact sheet')} ${S.sampleShots ? `<span class="sample-flag">${t('SAMPLE SHOOT')}</span>` : ''}</div>
+        <h1>${t('<em>{picks}</em> picks from {n} frames', { picks: S.picks.length, n: S.shots.length })}</h1>
+        <p class="lede">${tp(S.scenes.length, '{n} scene', '{n} scenes')} · ${tp(bursts, '{n} burst collapsed', '{n} bursts collapsed')} (${tp(dups, '{n} near-duplicate set aside', '{n} near-duplicates set aside')}). ${t('Circled frames are picks. Tap a frame to see why. Tap ＋ / ✓ to override, and Loupe learns from every change.')}</p>
       </div>
       <div class="row"><span id="busy" class="busy" hidden></span>
-        <button class="btn" data-act="duel">This or that</button>
-        ${claudeRoute() === 'server' ? (aiBusy() ? '<button class="btn" data-act="stopAi">Cancel</button>' : `<button class="btn" data-act="runAi">${S.selMode === 'claude' && S.ai?.state === 'done' ? 'Ask Claude again' : 'Select with Claude'}</button>`)
-          : canJudge() ? (S.judging ? '<button class="btn" data-act="stopJudge">Stop Claude</button>' : `<button class="btn" data-act="faces">${S.shots.some((x) => x.judge) ? 'Re-judge' : 'Judge'} with Claude</button>`) : ''}
-        <button class="btn hot" data-go="edit" ${S.picks.length ? '' : 'disabled'}>Edit picks →</button></div>
+        <button class="btn" data-act="duel">${t('This or that')}</button>
+        ${claudeRoute() === 'server' ? (aiBusy() ? `<button class="btn" data-act="stopAi">${t('Cancel')}</button>` : `<button class="btn" data-act="runAi">${t(S.selMode === 'claude' && S.ai?.state === 'done' ? 'Ask Claude again' : 'Select with Claude')}</button>`)
+          : canJudge() ? (S.judging ? `<button class="btn" data-act="stopJudge">${t('Stop Claude')}</button>` : `<button class="btn" data-act="faces">${t(S.shots.some((x) => x.judge) ? 'Re-judge with Claude' : 'Judge with Claude')}</button>`) : ''}
+        <button class="btn hot" data-go="edit" ${S.picks.length ? '' : 'disabled'}>${t('Edit picks →')}</button></div>
     </div>
     ${aiBannerHTML()}
+    <div class="shotbar" role="group" aria-label="${t('Filter by shot')}">
+      <button class="pchip" data-shot="" aria-pressed="${!S.shotFilter}">${t('All')} <span class="mono">${S.shots.length}</span></button>
+      ${SHOTS.filter((k) => counts[k]).map((k) => `<button class="pchip" data-shot="${k}" aria-pressed="${S.shotFilter === k}">${t(SHOT_LABEL[k])} <span class="mono">${counts[k]}</span></button>`).join('')}
+      <span class="note">${t(S.shots.some((x) => shotSource(x) === 'claude') ? 'Shot types from Claude' : 'Shot types estimated on your device')}</span>
+    </div>
     <div class="grid2">
-      <div>${S.scenes.map((sc, i) => sceneHTML(sc, i)).join('')}</div>
+      <div>${S.scenes.map((sc, i) => sceneHTML(sc.filter(visible), i, sc)).join('')}</div>
       <aside class="side">
         <div class="panel stack">
           <div class="row" style="justify-content:space-between;align-items:flex-end">
-            <div class="count">${S.picks.length}<small> / ${S.target} asked</small></div>
-            <div class="chips">${S.dir.tags.map((t) => `<span class="chip">${esc(t)}</span>`).join('')}</div>
+            <div class="count">${S.picks.length}<small> / ${t('{n} asked', { n: S.target })}</small></div>
+            <div class="chips">${S.dir.tags.map((x) => `<span class="chip">${esc(t(TAG_LABEL[x] || x))}</span>`).join('')}${(S.dir.shots || []).map((x) => `<span class="chip shotchip">${esc(t(SHOT_LABEL[x]))}</span>`).join('')}</div>
           </div>
           <div class="picklist">${S.picks.length ? S.picks.map((p) => {
             const c = S.selMode === 'claude' && aiPick(p.id);
             return `
             <div class="pick"><img src="${p.url}" alt="">
-              <div><div class="mono" style="font-size:12px">${esc(p.name)} · ${c ? `Claude #${c.rank}` : S.locked.has(p.id) ? 'your pick' : pct(p.score)}</div>
+              <div><div class="mono" style="font-size:12px">${esc(p.name)} · ${c ? t('Claude #{n}', { n: c.rank }) : S.locked.has(p.id) ? t('your pick') : pct(p.score)}${p.shot ? ` · ${t(SHOT_LABEL[p.shot])}` : ''}</div>
               ${c?.reason ? `<div class="note" style="margin-top:2px">${esc(c.reason)}</div>`
-                : S.selMode === 'claude' ? '' : `<div class="chips">${reasonsFor(p, S.weights, S.profile).map((r) => `<span class="chip">${esc(r)}</span>`).join('')}</div>`}</div></div>`;
-          }).join('') : `<p class="note">${aiBusy() ? 'Claude is choosing…' : S.ai?.state === 'failed' ? 'No picks yet. Try Claude again, or use local-only selection.' : 'No picks yet.'}</p>`}</div>
+                : S.selMode === 'claude' ? '' : `<div class="chips">${reasonsFor(p, S.weights, S.profile).map((r) => `<span class="chip">${esc(t(r))}</span>`).join('')}</div>`}</div></div>`;
+          }).join('') : `<p class="note">${t(aiBusy() ? 'Claude is choosing…' : S.ai?.state === 'failed' ? 'No picks yet. Try Claude again, or use local-only selection.' : 'No picks yet.')}</p>`}</div>
         </div>
         ${ins ? inspectorHTML(ins) : ''}
       </aside>
     </div>
   </section>`;
+  app.querySelectorAll('[data-shot]').forEach((b) => b.addEventListener('click', () => { S.shotFilter = b.dataset.shot || null; render(); }));
   setBusy(S.busy);
 }
 
-function sceneHTML(sc, i) {
-  const t0 = sc[0].time, t1 = sc[sc.length - 1].time;
-  const cam = sc.find((s) => s.exif.model)?.exif.model;
+function sceneHTML(sc, i, all = sc) {
+  if (!sc.length) return '';
+  const t0 = all[0].time, t1 = all[all.length - 1].time;
+  const cam = all.find((x) => x.exif.model)?.exif.model;
   return `<div class="scene">
-    <div class="scene-h"><h2>Scene ${String.fromCharCode(65 + (i % 26))}</h2>
-      <span class="mono note">${t0 ? `${fmtTime(t0)}${t1 && t1 - t0 > 60000 ? ' – ' + fmtClock(t1) : ''}` : 'grouped by look (no timestamps)'} · ${sc.length} frames${cam ? ' · ' + esc(cam) : ''}</span></div>
-    <div class="strip"><div class="frames">${sc.map((s) => frameHTML(s)).join('')}</div></div>
+    <div class="scene-h"><h2>${t('Scene {x}', { x: String.fromCharCode(65 + (i % 26)) })}</h2>
+      <span class="mono note">${t0 ? `${fmtTime(t0)}${t1 && t1 - t0 > 60000 ? ' – ' + fmtClock(t1) : ''}` : t('grouped by look (no timestamps)')} · ${tp(sc.length, '{n} frame', '{n} frames')}${sc.length < all.length ? ' ' + t('of {n}', { n: all.length }) : ''}${cam ? ' · ' + esc(cam) : ''}</span></div>
+    <div class="strip"><div class="frames">${sc.map((x) => frameHTML(x)).join('')}</div></div>
   </div>`;
 }
 
@@ -523,29 +666,31 @@ function frameHTML(s) {
   const num = S.shots.indexOf(s) + 1;
   const dupOf = s.dupOf && byId(s.dupOf);
   const flags = [];
-  if (s.eyes != null && s.eyes < 0.4) flags.push('<span class="tag amber">EYES SHUT</span>');
-  else if (s.burstSize > 1 && !s.dupOf) flags.push(`<span class="tag amber">BEST ×${s.burstSize}</span>`);
-  else if (dupOf) flags.push(`<span class="tag">DUP ${S.shots.indexOf(dupOf) + 1}</span>`);
+  if (s.eyes != null && s.eyes < 0.4) flags.push(`<span class="tag amber">${t('EYES SHUT')}</span>`);
+  else if (s.burstSize > 1 && !s.dupOf) flags.push(`<span class="tag amber">${t('BEST ×{n}', { n: s.burstSize })}</span>`);
+  else if (dupOf) flags.push(`<span class="tag">${t('DUP {n}', { n: S.shots.indexOf(dupOf) + 1 })}</span>`);
   return `<div class="frame ${picked ? 'picked' : ''} ${s.dupOf ? 'dup' : ''} ${S.inspect === s.id ? 'inspect' : ''}">
-    <button class="shot" data-act="inspect" data-id="${s.id}" style="border:0;padding:0;background:none;display:block;width:100%" aria-label="Inspect frame ${num}">
+    <button class="shot" data-act="inspect" data-id="${s.id}" style="border:0;padding:0;background:none;display:block;width:100%" aria-label="${t('Inspect frame {n}', { n: num })}">
       <img src="${s.url}" alt="" loading="lazy"></button>
     ${flags.join('')}
-    <button class="x" data-act="toggle" data-id="${s.id}" aria-label="${picked ? 'Remove from picks' : 'Add to picks'}" aria-pressed="${picked}">${picked ? '✓' : '＋'}</button>
+    <button class="x" data-act="toggle" data-id="${s.id}" aria-label="${t(picked ? 'Remove from picks' : 'Add to picks')}" aria-pressed="${picked}">${picked ? '✓' : '＋'}</button>
     ${picked ? LOOP : ''}
-    <div class="meta"><span>${num}${s.burstSize > 1 ? 'A' : ''}</span><span>${S.selMode === 'claude' && S.ai?.rankOf?.[s.id] ? '#' + S.ai.rankOf[s.id] : pct(s.score)}</span></div>
+    <div class="meta"><span>${num}${s.burstSize > 1 ? 'A' : ''}${s.shot ? ` · ${t(SHOT_LABEL[s.shot])}` : ''}</span><span>${S.selMode === 'claude' && S.ai?.rankOf?.[s.id] ? '#' + S.ai.rankOf[s.id] : pct(s.score)}</span></div>
   </div>`;
 }
 
 function inspectorHTML(s) {
   const e = s.exif;
   const cam = [e.model, e.focal && `${Math.round(e.focal)}mm`, e.fnum && `f/${e.fnum.toFixed(1)}`, e.iso && `ISO ${e.iso}`].filter(Boolean).join(' · ');
+  const src = s.source?.kind === 'pdf' ? t('PDF page {p} of {n}', { p: s.source.page, n: s.source.pages }) : s.source?.kind === 'heic' ? t('converted from HEIC') : '';
   return `<div class="panel stack">
-    <div class="row" style="justify-content:space-between"><h2>Frame ${S.shots.indexOf(s) + 1}</h2><span class="score">${pct(s.score)}<small> /100</small></span></div>
-    <div class="note mono">${esc(s.name)} · ${fmtClock(s.time)}${cam ? '<br>' + esc(cam) : ''}</div>
-    <div class="feat">${FEATURES.map((f) => `<div class="wt"><span>${f.label}</span><div class="bar"><i style="width:${pct(s.x[f.key])}%"></i></div><span class="mono">${pct(s.x[f.key])}</span></div>`).join('')}</div>
-    ${S.selMode === 'claude' && S.ai?.rankOf?.[s.id] ? `<p class="note"><b>Claude ranked this #${S.ai.rankOf[s.id]} of ${S.ai.ranking.length}.</b>${aiPick(s.id)?.reason ? ' ' + esc(aiPick(s.id).reason) : ''}</p>` : ''}
-    ${s.judge ? `<p class="note">Claude: ${esc(s.judge.note || '')}</p>` : '<p class="note">Taste and face scores are estimates (similarity to your past posts, skin regions) until Claude judges this frame.</p>'}
-    ${s.dupOf ? `<p class="note">Near-duplicate of frame ${S.shots.indexOf(byId(s.dupOf)) + 1}, which ${S.selMode === 'claude' ? 'Claude ranked higher' : 'scored higher'}.</p>` : ''}
+    <div class="row" style="justify-content:space-between"><h2>${t('Frame {n}', { n: S.shots.indexOf(s) + 1 })}</h2><span class="score">${pct(s.score)}<small> /100</small></span></div>
+    <div class="note mono">${esc(s.name)} · ${fmtClock(s.time)}${cam ? '<br>' + esc(cam) : ''}${src ? '<br>' + esc(src) : ''}</div>
+    ${s.shot ? `<div class="note"><b>${t('Shot')}:</b> ${t(SHOT_LABEL[s.shot])} <span class="mono">(${t(shotSource(s) === 'claude' ? 'Claude' : 'estimated')})</span></div>` : ''}
+    <div class="feat">${FEATURES.map((f) => `<div class="wt"><span>${t(f.label)}</span><div class="bar"><i style="width:${pct(s.x[f.key])}%"></i></div><span class="mono">${pct(s.x[f.key])}</span></div>`).join('')}</div>
+    ${S.selMode === 'claude' && S.ai?.rankOf?.[s.id] ? `<p class="note"><b>${t('Claude ranked this #{r} of {n}.', { r: S.ai.rankOf[s.id], n: S.ai.ranking.length })}</b>${aiPick(s.id)?.reason ? ' ' + esc(aiPick(s.id).reason) : ''}</p>` : ''}
+    ${s.judge ? `<p class="note">Claude: ${esc(s.judge.note || '')}</p>` : `<p class="note">${t('Taste and face scores are estimates (similarity to your past posts, skin regions) until Claude judges this frame.')}</p>`}
+    ${s.dupOf ? `<p class="note">${t(S.selMode === 'claude' ? 'Near-duplicate of frame {n}, which Claude ranked higher.' : 'Near-duplicate of frame {n}, which scored higher.', { n: S.shots.indexOf(byId(s.dupOf)) + 1 })}</p>` : ''}
   </div>`;
 }
 
@@ -556,7 +701,7 @@ function togglePick(id) {
   if (learned.pairs) {
     S.weights = learned.weights; S.duels += learned.pairs;
     saveTaste();
-    toast(`Noted. Your taste model learned from ${learned.pairs} comparison${learned.pairs > 1 ? 's' : ''}.`);
+    toast(tp(learned.pairs, 'Noted. Your taste model learned from {n} comparison.', 'Noted. Your taste model learned from {n} comparisons.'));
   }
   if (!added) {
     S.locked.delete(id); S.banned.add(id);
@@ -573,20 +718,20 @@ function togglePick(id) {
 function openDuel() {
   const pair = nextPair(S.shots, S.seen, S.target);
   const layer = $('#layer');
-  if (!pair) { layer.innerHTML = ''; toast('No close calls left to compare.'); render(); return; }
+  if (!pair) { layer.innerHTML = ''; toast(t('No close calls left to compare.')); render(); return; }
   const [a, b, key] = pair;
-  layer.innerHTML = `<div class="modal" role="dialog" aria-modal="true" aria-label="This or that">
+  layer.innerHTML = `<div class="modal" role="dialog" aria-modal="true" aria-label="${t('This or that')}">
     <div class="card">
       <div class="row" style="justify-content:space-between">
-        <div><div class="eyebrow">Train your taste · ${S.duels} so far</div><h2 style="font-size:20px;margin-top:4px">Which one would you post?</h2></div>
-        <button class="btn sm" data-act="closeDuel">Done</button></div>
+        <div><div class="eyebrow">${t('Train your taste · {n} so far', { n: S.duels })}</div><h2 style="font-size:20px;margin-top:4px">${t('Which one would you post?')}</h2></div>
+        <button class="btn sm" data-act="closeDuel">${t('Done')}</button></div>
       <div class="duel">
-        <button data-win="a"><img src="${a.url}" alt="Option A"><span>A · ← key</span></button>
-        <button data-win="b"><img src="${b.url}" alt="Option B"><span>B · → key</span></button>
+        <button data-win="a"><img src="${a.url}" alt="${t('Option A')}"><span>${t('A · ← key')}</span></button>
+        <button data-win="b"><img src="${b.url}" alt="${t('Option B')}"><span>${t('B · → key')}</span></button>
       </div>
       <div class="row" style="justify-content:space-between">
-        <span class="note">Loupe asks about the closest calls, where your answer teaches it the most.</span>
-        <button class="btn sm ghost" data-act="skipDuel">Skip</button></div>
+        <span class="note">${t('Loupe asks about the closest calls, where your answer teaches it the most.')}</span>
+        <button class="btn sm ghost" data-act="skipDuel">${t('Skip')}</button></div>
       ${weightsHTML(S.weights)}
     </div></div>`;
   const choose = (win) => {
@@ -635,7 +780,7 @@ async function findRefFaces(signal) {
   const per = Math.max(1, Math.min(S.sampleImages.maxCount || 8, 16));
   for (let i = 0; i < todo.length && !signal.aborted; i += per) {
     const batch = todo.slice(i, i + per);
-    setBusy(`Claude is finding faces in your past edits (${i}/${todo.length})…`);
+    setBusy(t('Claude is finding faces in your past edits ({i}/{n})…', { i, n: todo.length }));
     const res = await S.sample.json(`These ${batch.length} photos are numbered 1 to ${batch.length}. For each, return {"photo": number, "faces": [[x0, y0, x1, y1]]}: a box around each visible face (forehead to chin) as fractions of image width and height, 0 to 1. Empty array if there is no face. Output only the JSON array.`,
       { images: batch.map((r) => r.thumb), modelTier: 'default', signal });
     for (const [j, r] of (Array.isArray(res) ? res : []).entries()) {
@@ -660,9 +805,10 @@ function applyJudgments(batch, res) {
     if (!s) return;
     const boxes = validBoxes(r.faces);
     const eyes = clamp01(r.eyes_open), ex = clamp01(r.expression), an = clamp01(r.angle);
-    s.judge = { taste: clamp01(r.taste), note: String(r.note || '').slice(0, 70) };
+    s.judge = { taste: clamp01(r.taste), note: String(r.note || '').slice(0, 70), shot: SHOTS.includes(r.shot) ? r.shot : null };
     s.face = r.person === false ? { score: 0.5, eyes: 1, boxes: [] } : { score: 0.4 * eyes + 0.35 * ex + 0.25 * an, eyes, boxes };
   });
+  refreshShots(); // Claude's shot categories replace the on-device estimates
 }
 
 /* ---- Claude selection through the Loupe backend ---- */
@@ -704,7 +850,7 @@ async function toBase64(blob) {
 
 async function apiError(r) {
   const out = await r.json().catch(() => null);
-  const e = new Error(out?.error?.message || `The Loupe server answered ${r.status}.`);
+  const e = new Error(out?.error?.message || t('The Loupe server answered {status}.', { status: r.status }));
   e.code = out?.error?.code || `http_${r.status}`;
   e.requestId = out?.requestId;
   return e;
@@ -716,30 +862,31 @@ async function runClaudeSelection() {
   if (claudeRoute() !== 'server' || aiBusy()) return;
   const ctrl = new AbortController();
   S.selMode = 'claude';
-  S.ai = { state: 'preparing', ctrl, startedAt: Date.now(), detail: 'Checking the shoot on your device…' };
+  S.ai = { state: 'preparing', ctrl, startedAt: Date.now(), detail: t('Checking the shoot on your device…') };
   S.picks = [];
   render();
   try {
     // limits (and a wake-up call: free Render services sleep and can take ~a minute to start)
     if (!S.server) {
-      S.ai.detail = 'Connecting to the Loupe server…';
+      S.ai.detail = t('Connecting to the Loupe server…');
       render();
       const h = await fetch(apiUrl('/api/health'), { cache: 'no-store', signal: AbortSignal.any ? AbortSignal.any([ctrl.signal, AbortSignal.timeout(90000)]) : ctrl.signal });
       if (!h.ok) throw await apiError(h);
       const health = await h.json();
-      if (!health?.ok || !health.limits) throw Object.assign(new Error('The Loupe server did not answer as expected.'), { code: 'bad_health' });
+      if (!health?.ok || !health.limits) throw Object.assign(new Error(t('The Loupe server did not answer as expected.')), { code: 'bad_health' });
       S.server = { ...health.limits, model: health.model };
     }
     const max = S.server.maxCandidates;
     const cands = aiCandidates(max);
     const refs = spread(S.refs, Math.min(3, S.server.maxReferences));
     const target = Math.min(S.target, cands.length);
-    S.ai.detail = `Compressing ${cands.length} previews${refs.length ? ` and ${refs.length} past edits` : ''}…`;
+    S.ai.detail = t(refs.length ? 'Compressing {n} previews and {r} past edits…' : 'Compressing {n} previews…', { n: cands.length, r: refs.length });
     render();
     const tooBig = (b) => b.size > S.server.maxImageBytes;
     const body = {
       brief: S.brief.slice(0, 500),
       target,
+      lang: getLang(),
       styleTags: S.profile ? describeProfile(S.profile).slice(0, 12) : [],
       references: await Promise.all(refs.filter((r) => !tooBig(r.thumb)).map(async (r, i) => ({ id: `ref-${i + 1}`, data: await toBase64(r.thumb) }))),
       candidates: await Promise.all(cands.filter((s) => !tooBig(s.thumb)).map(async (s) => ({
@@ -753,10 +900,12 @@ async function runClaudeSelection() {
         },
       }))),
     };
-    if (ctrl.signal.aborted) throw Object.assign(new Error('Cancelled.'), { name: 'AbortError' });
+    if (ctrl.signal.aborted) throw Object.assign(new Error(t('Cancelled.')), { name: 'AbortError' });
     const payloadKb = Math.round(JSON.stringify(body).length / 1024);
     S.ai = { ...S.ai, state: 'analyzing', sent: body.candidates.length, total: S.shots.length, refs: body.references.length, payloadKb, sentAt: Date.now(),
-      detail: `Claude is looking at ${body.candidates.length} photo${body.candidates.length === 1 ? '' : 's'}${body.candidates.length < S.shots.length ? ` (of ${S.shots.length}; the rest were set aside by local checks)` : ''}${body.references.length ? ` next to ${body.references.length} of your past edits` : ''}.` };
+      detail: [tp(body.candidates.length, 'Claude is looking at {n} photo', 'Claude is looking at {n} photos'),
+        body.candidates.length < S.shots.length ? t('(of {n}; the rest were set aside by local checks)', { n: S.shots.length }) : '',
+        body.references.length ? t('next to {n} of your past edits', { n: body.references.length }) : ''].filter(Boolean).join(' ') + (getLang() === 'zh' ? '。' : '.') };
     render();
     const r = await fetch(apiUrl('/api/select'), {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -764,7 +913,7 @@ async function runClaudeSelection() {
     });
     if (!r.ok) throw await apiError(r);
     const out = await r.json();
-    if (!Array.isArray(out?.selected) || !Array.isArray(out.ranking)) throw Object.assign(new Error('The Loupe server returned an unexpected answer.'), { code: 'bad_response' });
+    if (!Array.isArray(out?.selected) || !Array.isArray(out.ranking)) throw Object.assign(new Error(t('The Loupe server returned an unexpected answer.')), { code: 'bad_response' });
     const sentIds = new Set(body.candidates.map((c) => c.id));
     const ranking = out.ranking.filter((id) => sentIds.has(id));
     applyJudgments(cands, out.results || []);
@@ -787,10 +936,10 @@ async function runClaudeSelection() {
     S.ai = {
       state: 'failed', ctrl: null,
       cancelled,
-      message: cancelled ? 'You cancelled the Claude selection.'
-        : timedOut ? 'The Loupe server took too long to answer.'
-        : offline ? `Couldn't reach the Loupe server${API_BASE ? ` at ${API_BASE}` : ''}. It may be asleep, down, or not allowing this site (CORS).`
-        : e?.message || 'Something went wrong.',
+      message: cancelled ? t('You cancelled the Claude selection.')
+        : timedOut ? t('The Loupe server took too long to answer.')
+        : offline ? t("Couldn't reach the Loupe server{at}. It may be asleep, down, or not allowing this site (CORS).", { at: API_BASE ? ` (${API_BASE})` : '' })
+        : e?.message || t('Something went wrong.'),
       code: cancelled ? 'cancelled' : timedOut ? 'timeout' : offline ? 'unreachable' : e?.code,
       requestId: e?.requestId,
     };
@@ -814,23 +963,23 @@ function aiBannerHTML() {
   const a = S.ai;
   if (!a) {
     if (!S.culled || claudeRoute()) return '';
-    return `<div class="ai-banner local" role="status"><div><b>Local-only selection.</b> Claude isn't connected on this page, so these picks come from on-device scoring.</div></div>`;
+    return `<div class="ai-banner local" role="status"><div><b>${t('Local-only selection.')}</b> ${t("Claude isn't connected on this page, so these picks come from on-device scoring.")}</div></div>`;
   }
-  if (a.state === 'preparing') return `<div class="ai-banner busy" role="status" aria-live="polite"><span class="spin" aria-hidden="true"></span><div><b>Preparing photos</b><div class="note">${esc(a.detail || '')}</div></div></div>`;
-  if (a.state === 'analyzing') return `<div class="ai-banner busy" role="status" aria-live="polite"><span class="spin" aria-hidden="true"></span><div><b>Analyzing with Claude</b><div class="note">${esc(a.detail || '')} Sent ${a.payloadKb} KB. This usually takes 20 to 60 seconds.</div></div></div>`;
+  if (a.state === 'preparing') return `<div class="ai-banner busy" role="status" aria-live="polite"><span class="spin" aria-hidden="true"></span><div><b>${t('Preparing photos')}</b><div class="note">${esc(a.detail || '')}</div></div></div>`;
+  if (a.state === 'analyzing') return `<div class="ai-banner busy" role="status" aria-live="polite"><span class="spin" aria-hidden="true"></span><div><b>${t('Analyzing with Claude')}</b><div class="note">${esc(a.detail || '')} ${t('Sent {kb} KB. This usually takes 20 to 60 seconds.', { kb: a.payloadKb })}</div></div></div>`;
   if (a.state === 'done') {
     const u = a.usage || {};
-    return `<div class="ai-banner ok" role="status"><div><b>Selection complete.</b> Claude chose ${a.selected.length} of ${a.sent} photo${a.sent === 1 ? '' : 's'}${a.sent < a.total ? ` (${a.total - a.sent} set aside by local checks)` : ''}.
-      <div class="note mono">${esc(a.model || '')} · ${fmtK(u.input_tokens || 0)} in / ${fmtK(u.output_tokens || 0)} out tokens · est. ${fmtUsd(a.costUsd)} · ${a.seconds}s${a.requestId ? ` · request ${esc(a.requestId.slice(0, 8))}` : ''}</div></div></div>`;
+    return `<div class="ai-banner ok" role="status"><div><b>${t('Selection complete.')}</b> ${t('Claude chose {k} of {n} photos.', { k: a.selected.length, n: a.sent })}${a.sent < a.total ? ' ' + t('({n} set aside by local checks)', { n: a.total - a.sent }) : ''}
+      <div class="note mono">${esc(a.model || '')} · ${t('{in} in / {out} out tokens', { in: fmtK(u.input_tokens || 0), out: fmtK(u.output_tokens || 0) })} · ${t('est. {cost}', { cost: fmtUsd(a.costUsd) })} · ${a.seconds}s${a.requestId ? ` · ${t('request')} ${esc(a.requestId.slice(0, 8))}` : ''}</div></div></div>`;
   }
-  if (a.state === 'failed') return `<div class="ai-banner err" role="alert"><div><b>AI selection failed.</b> ${esc(a.message)}${a.code && !a.cancelled ? ` <span class="mono note">(${esc(a.code)}${a.requestId ? ' · ' + esc(a.requestId.slice(0, 8)) : ''})</span>` : ''}
-      <div class="note">No photos were picked. Nothing is chosen for you until you decide.</div></div>
-      <div class="row"><button class="btn sm primary" data-act="runAi">Try Claude again</button><button class="btn sm" data-act="localSelect">Use local-only selection</button></div></div>`;
+  if (a.state === 'failed') return `<div class="ai-banner err" role="alert"><div><b>${t('AI selection failed.')}</b> ${esc(a.message)}${a.code && !a.cancelled ? ` <span class="mono note">(${esc(a.code)}${a.requestId ? ' · ' + esc(a.requestId.slice(0, 8)) : ''})</span>` : ''}
+      <div class="note">${t('No photos were picked. Nothing is chosen for you until you decide.')}</div></div>
+      <div class="row"><button class="btn sm primary" data-act="runAi">${t('Try Claude again')}</button><button class="btn sm" data-act="localSelect">${t('Use local-only selection')}</button></div></div>`;
   if (a.state === 'local') {
-    const why = a.auto ? 'This sample was picked on your device when the page opened; Claude hasn\'t looked at it yet.'
-      : !claudeRoute() ? 'Claude isn\'t connected on this page, so these picks come from on-device scoring.'
-      : 'Claude was not used for these picks.';
-    return `<div class="ai-banner local" role="status"><div><b>Local-only selection.</b> ${why}</div>${claudeRoute() === 'server' ? '<div class="row"><button class="btn sm primary" data-act="runAi">Select with Claude</button></div>' : ''}</div>`;
+    const why = a.auto ? t("This sample was picked on your device when the page opened; Claude hasn't looked at it yet.")
+      : !claudeRoute() ? t("Claude isn't connected on this page, so these picks come from on-device scoring.")
+      : t('Claude was not used for these picks.');
+    return `<div class="ai-banner local" role="status"><div><b>${t('Local-only selection.')}</b> ${why}</div>${claudeRoute() === 'server' ? `<div class="row"><button class="btn sm primary" data-act="runAi">${t('Select with Claude')}</button></div>` : ''}</div>`;
   }
   return '';
 }
@@ -851,7 +1000,7 @@ async function judgeWithClaude() {
   try { await findRefFaces(ctrl.signal); } catch (e) { failed = e; }
   for (let i = 0; i < pool.length && !ctrl.signal.aborted && !failed; i += perBatch) {
     const batch = pool.slice(i, i + perBatch);
-    setBusy(`Claude has judged ${done} of ${pool.length} frames…`);
+    setBusy(t('Claude has judged {done} of {n} frames…', { done, n: pool.length }));
     try {
       const res = await S.sample.json(judgePrompt(refs.length, batch.length), {
         images: [...refs.map((r) => r.thumb), ...batch.map((b) => b.thumb)], modelTier: 'default', signal: ctrl.signal,
@@ -864,8 +1013,8 @@ async function judgeWithClaude() {
   S.judging = null;
   S.editedCache = {}; // face boxes may have changed
   setBusy(null);
-  if (failed && !ctrl.signal.aborted) toast(failed.code === 'not_granted' ? 'Claude access was declined, so picks use local scores only.' : `Claude couldn't finish judging: ${failed.message || failed.code}`);
-  else if (done) toast(`Claude judged ${done} frames against your past posts. Picks updated.`);
+  if (failed && !ctrl.signal.aborted) toast(failed.code === 'not_granted' ? t('Claude access was declined, so picks use local scores only.') : t("Claude couldn't finish judging: {err}", { err: failed.message || failed.code }));
+  else if (done) toast(t('Claude judged {n} frames against your past posts. Picks updated.', { n: done }));
   rescore();
   render();
 }
@@ -904,24 +1053,24 @@ const PROPS = [
 const fmtProp = (k, v) => (k === 'width' || k === 'jaw' ? v.toFixed(2) : Math.round(v * 100) + '%');
 
 function proportionsHTML(sh) {
-  return `<div class="eyebrow" style="margin-top:6px">Face proportions · used by Match my proportions</div>
-    <dl class="kv mono props">${PROPS.map(([k, label, how]) => `<dt>${label} <small>${how}</small></dt><dd>${fmtProp(k, sh.show[k])}</dd>`).join('')}</dl>
-    <div class="note">Median of ${sh.n} past edit${sh.n > 1 ? 's' : ''} with a front-facing face.</div>`;
+  return `<div class="eyebrow" style="margin-top:6px">${t('Face proportions · used by Match my proportions')}</div>
+    <dl class="kv mono props">${PROPS.map(([k, label, how]) => `<dt>${t(label)} <small>${t(how)}</small></dt><dd>${fmtProp(k, sh.show[k])}</dd>`).join('')}</dl>
+    <div class="note">${tp(sh.n, 'Median of {n} past edit with a front-facing face.', 'Median of {n} past edits with a front-facing face.')}</div>`;
 }
 
 // This photo's proportions, after the edit, and the creator's typical ones.
 function shapeStatus(s, face) {
-  if (!face.warp) return '<p class="note">Face shape tools need the face landmarks, which weren\'t found in this photo.</p>';
+  if (!face.warp) return `<p class="note">${t("Face shape tools need the face landmarks, which weren't found in this photo.")}</p>`;
   const P = toPx(face.warp.pts, s.origW, s.origH);
   const before = measureShape(P), after = measureShape(forwardPts(P, buildOps(P, face.warp.amounts)));
   const target = S.profile?.face?.shape;
   const turned = Math.abs(before.yaw) > 0.3;
-  return `<table class="props-table mono"><thead><tr><th></th><th>Photo</th><th>Edited</th><th>Your look</th></tr></thead><tbody>
-    ${PROPS.map(([k, label]) => `<tr><th>${label}</th><td>${fmtProp(k, before.show[k])}</td><td>${fmtProp(k, after.show[k])}</td><td>${target ? fmtProp(k, target.show[k]) : '–'}</td></tr>`).join('')}
+  return `<table class="props-table mono"><thead><tr><th></th><th>${t('Photo')}</th><th>${t('Edited')}</th><th>${t('Your look')}</th></tr></thead><tbody>
+    ${PROPS.map(([k, label]) => `<tr><th>${t(label)}</th><td>${fmtProp(k, before.show[k])}</td><td>${fmtProp(k, after.show[k])}</td><td>${target ? fmtProp(k, target.show[k]) : '–'}</td></tr>`).join('')}
     </tbody></table>
-    <p class="note">${!target ? 'None of your past edits had a clear front-facing face yet, so only the manual shape sliders apply.'
-      : turned ? 'Head is turned, so proportions can\'t be compared fairly. Auto-match is off for this photo; manual sliders still work.'
-      : `Proportions are nudged toward the median of ${target.n} past edit${target.n > 1 ? 's' : ''}, capped to stay subtle. Main face only.`}</p>`;
+    <p class="note">${!target ? t('None of your past edits had a clear front-facing face yet, so only the manual shape sliders apply.')
+      : turned ? t("Head is turned, so proportions can't be compared fairly. Auto-match is off for this photo; manual sliders still work.")
+      : tp(target.n, 'Proportions are nudged toward the median of {n} past edit, capped to stay subtle. Main face only.', 'Proportions are nudged toward the median of {n} past edits, capped to stay subtle. Main face only.')}</p>`;
 }
 const previewCache = new Map();
 
@@ -939,11 +1088,12 @@ async function previewSource(s, side = 1200) {
 let editTimer = 0, lastAfter = null, lastBefore = null, lastFaces = [];
 
 function faceStatus(face) {
-  if (!face.boxes.length) return 'No face found in this photo, so Match my look leaves it unchanged.' + (canJudge() ? ' Judging with Claude finds faces more reliably.' : '');
-  if (!S.profile?.face?.n) return 'Face found, but none of your past edits had a detectable face yet. Add a few where your face is visible.';
-  if (!face.stats) return 'Face found, but too little visible skin to measure.';
+  if (!face.boxes.length) return t('No face found in this photo, so Match my look leaves it unchanged.') + (canJudge() ? ' ' + t('Judging with Claude finds faces more reliably.') : '');
+  if (!S.profile?.face?.n) return t('Face found, but none of your past edits had a detectable face yet. Add a few where your face is visible.');
+  if (!face.stats) return t('Face found, but too little visible skin to measure.');
   const p = face.plan, sg = (v) => (v >= 0 ? '+' : '') + v.toFixed(1);
-  return `Face: brightness ${sg(p.dL)} · warmth ${sg(p.db)} · rosiness ${sg(p.da)} · ${Math.round(p.smooth * 100)}% smoothing, matched to ${S.profile.face.n} past edit${S.profile.face.n > 1 ? 's' : ''}.`;
+  return tp(S.profile.face.n, 'Face: brightness {dL} · warmth {db} · rosiness {da} · {smooth}% smoothing, matched to {n} past edit.', 'Face: brightness {dL} · warmth {db} · rosiness {da} · {smooth}% smoothing, matched to {n} past edits.',
+    { dL: sg(p.dL), db: sg(p.db), da: sg(p.da), smooth: Math.round(p.smooth * 100) });
 }
 
 function renderEdit_(app) {
@@ -954,42 +1104,42 @@ function renderEdit_(app) {
   <section class="view">
     <div class="head">
       <div>
-        <div class="eyebrow">Step 4 · Auto-edit</div>
-        <h1>Faces edited to <em>your look</em></h1>
-        <p class="lede">Match my look only touches faces: skin brightness, color and smoothness, and face proportions like eye, nose and face size, move toward how you retouched your past photos. The rest of each photo keeps its original tone unless you change it with the sliders. Drag the divider to compare, or enlarge to check the detail.</p>
+        <div class="eyebrow">${t('Step 4 · Auto-edit')}</div>
+        <h1>${t('Faces edited to <em>your look</em>')}</h1>
+        <p class="lede">${t('Match my look only touches faces: skin brightness, color and smoothness, and face proportions like eye, nose and face size, move toward how you retouched your past photos. The rest of each photo keeps its original tone unless you change it with the sliders. Drag the divider to compare, or enlarge to check the detail.')}</p>
       </div>
       <div class="row"><span id="busy" class="busy" hidden></span>
-        <button class="btn" data-act="exportAll">Export all</button>
-        <button class="btn hot" data-go="cover">Pick covers →</button></div>
+        <button class="btn" data-act="exportAll">${t('Export all')}</button>
+        <button class="btn hot" data-go="cover">${t('Pick covers →')}</button></div>
     </div>
     <div class="editor">
       <div class="reel">${S.picks.map((p) => `<button data-act="active" data-id="${p.id}" aria-pressed="${p.id === s.id}"><img src="${p.url}" alt="${esc(p.name)}"></button>`).join('')}</div>
-      <div class="stage"><span class="lbl" style="left:24px">BEFORE</span><span class="lbl" style="right:24px">AFTER</span>
+      <div class="stage"><span class="lbl" style="left:24px">${t('BEFORE')}</span><span class="lbl" style="right:24px">${t('AFTER')}</span>
         <div class="compare" id="compare"><canvas id="view" width="10" height="10"></canvas></div>
-        <button class="zoom-btn" data-act="zoom" aria-label="Enlarge photo to see detail">⤢ Enlarge</button></div>
+        <button class="zoom-btn" data-act="zoom" aria-label="${t('Enlarge photo to see detail')}">⤢ ${t('Enlarge')}</button></div>
       <div class="panel stack">
-        <div class="row" style="justify-content:space-between"><h2>${esc(s.name)}</h2><span class="note mono">${S.profile ? `profile · ${S.profile.n} refs` : 'no profile yet'}</span></div>
+        <div class="row" style="justify-content:space-between"><h2>${esc(s.name)}</h2><span class="note mono">${S.profile ? t('profile · {n} refs', { n: S.profile.n }) : t('no profile yet')}</span></div>
         <section class="esec">
-          <div class="eyebrow">Match my look</div>
+          <div class="eyebrow">${t('Match my look')}</div>
           <div class="sliders">${ADJUST.filter((d) => d.group === 'match').map((d) => sliderHTML(d, a)).join('')}</div>
-          <p class="note" id="faceStatus">Reading the face…</p>
+          <p class="note" id="faceStatus">${t('Reading the face…')}</p>
           <div id="shapeStatus"></div>
-          <label class="row" style="font-size:13px;font-weight:600"><input type="checkbox" id="showFaces" ${S.showFaces ? 'checked' : ''}> Outline detected faces</label>
+          <label class="row" style="font-size:13px;font-weight:600"><input type="checkbox" id="showFaces" ${S.showFaces ? 'checked' : ''}> ${t('Outline detected faces')}</label>
         </section>
-        <details class="esec" open><summary class="eyebrow">Face shape</summary>
-          <p class="note">Adds to Match my proportions. Applies to the main face.</p>
+        <details class="esec" open><summary class="eyebrow">${t('Face shape')}</summary>
+          <p class="note">${t('Adds to Match my proportions. Applies to the main face.')}</p>
           <div class="sliders">${ADJUST.filter((d) => d.group === 'shape').map((d) => sliderHTML(d, a)).join('')}</div>
         </details>
-        <details class="esec" open><summary class="eyebrow">Skin &amp; photo</summary>
+        <details class="esec" open><summary class="eyebrow">${t('Skin & photo')}</summary>
           <div class="sliders">${ADJUST.filter((d) => d.group === 'photo').map((d) => sliderHTML(d, a)).join('')}
-            <label class="row" style="font-size:13px;font-weight:600"><input type="checkbox" id="adj-mono" ${a.mono ? 'checked' : ''}> Black & white</label></div>
+            <label class="row" style="font-size:13px;font-weight:600"><input type="checkbox" id="adj-mono" ${a.mono ? 'checked' : ''}> ${t('Black & white')}</label></div>
         </details>
         <div class="row">
-          <button class="btn sm" data-act="resetAdj">Reset</button>
-          <button class="btn sm" data-act="applyAll">Apply to all picks</button>
+          <button class="btn sm" data-act="resetAdj">${t('Reset')}</button>
+          <button class="btn sm" data-act="applyAll">${t('Apply to all picks')}</button>
         </div>
         <div class="row">
-          <button class="btn sm primary" data-act="exportOne">Export this photo</button>
+          <button class="btn sm primary" data-act="exportOne">${t('Export this photo')}</button>
         </div>
       </div>
     </div>
@@ -1009,7 +1159,7 @@ function renderEdit_(app) {
 }
 
 const sliderHTML = (d, a) => `
-  <div class="slider ${d.group === 'match' ? 'key' : ''}"><label for="adj-${d.key}">${d.label}<span id="v-${d.key}">${fmtAdj(d, a[d.key])}</span></label>
+  <div class="slider ${d.group === 'match' ? 'key' : ''}"><label for="adj-${d.key}">${t(d.label)}<span id="v-${d.key}">${fmtAdj(d, a[d.key])}</span></label>
   <input type="range" id="adj-${d.key}" data-adj="${d.key}" min="${d.min}" max="${d.max}" step="${d.step}" value="${a[d.key]}"></div>`;
 
 function fmtAdj(d, v) {
@@ -1079,20 +1229,20 @@ let zoomKeys = null, zoomToken = null;
 async function openZoom(s) {
   if (!s || !lastAfter) return;
   const layer = $('#layer');
-  layer.innerHTML = `<div class="zoomer" role="dialog" aria-modal="true" aria-label="Enlarged photo">
+  layer.innerHTML = `<div class="zoomer" role="dialog" aria-modal="true" aria-label="${t('Enlarged photo')}">
     <div class="zbar">
       <strong class="zname">${esc(s.name)}</strong>
-      <div class="seg" role="group" aria-label="Show">
-        <button data-zmode="after" aria-pressed="true">After</button><button data-zmode="before" aria-pressed="false">Before</button><button data-zmode="split" aria-pressed="false">Split</button></div>
-      <input type="range" id="zsplit" min="0" max="1" step="0.01" value="${S.split}" aria-label="Split position" hidden>
-      <div class="seg"><button data-z="out" aria-label="Zoom out">−</button><span class="zpct mono" id="zpct">Fit</span><button data-z="in" aria-label="Zoom in">+</button></div>
-      <button class="btn sm" data-z="fit">Fit</button>
-      <button class="btn sm" data-z="face">Face</button>
-      <span class="busy" id="zbusy">Rendering full detail…</span>
-      <button class="btn sm primary zclose" data-z="close" aria-label="Close enlarged view">Done</button>
+      <div class="seg" role="group" aria-label="${t('Show')}">
+        <button data-zmode="after" aria-pressed="true">${t('After')}</button><button data-zmode="before" aria-pressed="false">${t('Before')}</button><button data-zmode="split" aria-pressed="false">${t('Split')}</button></div>
+      <input type="range" id="zsplit" min="0" max="1" step="0.01" value="${S.split}" aria-label="${t('Split position')}" hidden>
+      <div class="seg"><button data-z="out" aria-label="${t('Zoom out')}">−</button><span class="zpct mono" id="zpct">${t('Fit')}</span><button data-z="in" aria-label="${t('Zoom in')}">+</button></div>
+      <button class="btn sm" data-z="fit">${t('Fit')}</button>
+      <button class="btn sm" data-z="face">${t('Face')}</button>
+      <span class="busy" id="zbusy">${t('Rendering full detail…')}</span>
+      <button class="btn sm primary zclose" data-z="close" aria-label="${t('Close enlarged view')}">${t('Done')}</button>
     </div>
     <div class="zview" id="zview"><canvas id="zc"></canvas></div>
-    <div class="zhint note">Scroll or pinch to zoom · drag to move · double-click to zoom in · hold B for before · Esc to close</div>
+    <div class="zhint note">${t('Scroll or pinch to zoom · drag to move · double-click to zoom in · hold B for before · Esc to close')}</div>
   </div>`;
   const token = (zoomToken = {});
   const view = $('#zview'), cv = $('#zc'), ctx = cv.getContext('2d');
@@ -1114,7 +1264,7 @@ async function openZoom(s) {
     V.ty = h <= vh ? (vh - h) / 2 : Math.min(0, Math.max(vh - h, V.ty));
     cv.style.transform = `translate(${V.tx}px, ${V.ty}px) scale(${V.z})`;
     cv.classList.toggle('px', V.z * devicePixelRatio > 2.5); // show real pixels when far in
-    $('#zpct').textContent = V.z <= V.fit * 1.01 ? 'Fit' : Math.round((V.z / V.fit) * 100) + '%';
+    $('#zpct').textContent = V.z <= V.fit * 1.01 ? t('Fit') : Math.round((V.z / V.fit) * 100) + '%';
   };
   const fit = () => {
     V.fit = Math.min(view.clientWidth / cv.width, view.clientHeight / cv.height);
@@ -1127,7 +1277,7 @@ async function openZoom(s) {
   };
   const toFace = () => {
     const b = mainFace(facesOf(s));
-    if (!b) { toast('No face found to zoom to.'); return; }
+    if (!b) { toast(t('No face found to zoom to.')); return; }
     const fw = (b[2] - b[0]) * cv.width, fh = (b[3] - b[1]) * cv.height;
     V.z = Math.max(V.fit, Math.min(V.fit * 16, Math.min(view.clientWidth / fw, view.clientHeight / fh) * 0.6));
     V.tx = view.clientWidth / 2 - ((b[0] + b[2]) / 2) * cv.width * V.z;
@@ -1208,7 +1358,7 @@ async function fullRender(s, side = 4096) {
 const outName = (s, suffix = 'loupe') => s.name.replace(/\.[^.]+$/, '') + `-${suffix}.jpg`;
 
 async function exportOne(s) {
-  setBusy('Rendering full size…');
+  setBusy(t('Rendering full size…'));
   const blob = await canvasBlob(await fullRender(s), 'image/jpeg', 0.93);
   setBusy(null);
   await saveFile(outName(s), blob);
@@ -1219,10 +1369,10 @@ async function exportAll() {
   const zip = new window.JSZip();
   for (let i = 0; i < S.picks.length; i++) {
     const s = S.picks[i];
-    setBusy(`Rendering ${i + 1}/${S.picks.length}…`);
+    setBusy(t('Rendering {i}/{n}…', { i: i + 1, n: S.picks.length }));
     zip.file(outName(s), await canvasBlob(await fullRender(s), 'image/jpeg', 0.93));
   }
-  setBusy('Zipping…');
+  setBusy(t('Zipping…'));
   const blob = await zip.generateAsync({ type: 'blob' });
   setBusy(null);
   await saveFile(`loupe-picks-${S.picks.length}.zip`, blob);
@@ -1239,8 +1389,8 @@ async function editedVersion(s) {
 }
 
 async function renderCover(app) {
-  app.innerHTML = `<section class="view"><div class="head"><div><div class="eyebrow">Step 5 · Cover</div>
-    <h1>Finding your <em>covers</em></h1></div><span class="busy">Scoring edited picks for each platform…</span></div></section>`;
+  app.innerHTML = `<section class="view"><div class="head"><div><div class="eyebrow">${t('Step 5 · Cover')}</div>
+    <h1>${t('Finding your <em>covers</em>')}</h1></div><span class="busy">${t('Scoring edited picks for each platform…')}</span></div></section>`;
   const items = [];
   for (const s of S.picks) {
     const e = await editedVersion(s);
@@ -1253,15 +1403,15 @@ async function renderCover(app) {
   <section class="view">
     <div class="head">
       <div>
-        <div class="eyebrow">Step 5 · Cover</div>
-        <h1>Your <em>covers</em>, per platform</h1>
-        <p class="lede">Every edited pick is reframed for each app on its own: Loupe moves and zooms the crop so the eyes, face size and title space land where that feed wants them, clear of the app's buttons and captions. Then it ranks the picks on what that feed rewards.</p>
+        <div class="eyebrow">${t('Step 5 · Cover')}</div>
+        <h1>${t('Your <em>covers</em>, per platform')}</h1>
+        <p class="lede">${t("Every edited pick is reframed for each app on its own: Loupe moves and zooms the crop so the eyes, face size and title space land where that feed wants them, clear of the app's buttons and captions. Then it ranks the picks on what that feed rewards.")}</p>
       </div>
       <div class="row"><span id="busy" class="busy" hidden></span>
-        <label class="row" style="font-size:13px;font-weight:600"><input type="checkbox" id="safeToggle" ${S.safe ? 'checked' : ''}> Show app UI zones</label></div>
+        <label class="row" style="font-size:13px;font-weight:600"><input type="checkbox" id="safeToggle" ${S.safe ? 'checked' : ''}> ${t('Show app UI zones')}</label></div>
     </div>
     <div class="platforms ${S.safe ? '' : 'safe-off'}" id="plats">${ranked.map(({ p, list }) => coverCardHTML(p, list)).join('')}</div>
-    <p class="note" style="margin-top:20px;max-width:75ch">Ranking weights start from public creator guidance for each platform. Once your accounts are connected, they're retrained on the views your own covers actually got.</p>
+    <p class="note" style="margin-top:20px;max-width:75ch">${t("Ranking weights start from public creator guidance for each platform. Once your accounts are connected, they're retrained on the views your own covers actually got.")}</p>
   </section>`;
   ranked.forEach(({ p, list }) => drawCover(p, list[S.coverChoice[p.id] || 0]));
   $('#safeToggle').addEventListener('change', (e) => { S.safe = e.target.checked; $('#plats').classList.toggle('safe-off', !S.safe); });
@@ -1276,6 +1426,11 @@ async function renderCover(app) {
   setBusy(S.busy);
 }
 
+// framingNote() from covers.js, composed here so it can be translated
+const framingText = (r) => (!r.it.faceBox ? t('No face found: framed on the strongest subject')
+  : [t('Eyes at {p}% height', { p: Math.round(r.crop.eyeY * 100) }), t('face fills {p}%', { p: Math.round(r.crop.fh * 100) }),
+    r.crop.zoom < 0.97 ? t('{p}% zoom', { p: Math.round(100 / r.crop.zoom) }) : ''].filter(Boolean).join(' · '));
+
 function coverCardHTML(p, list) {
   const i = S.coverChoice[p.id] || 0;
   const r = list[i];
@@ -1287,19 +1442,19 @@ function coverCardHTML(p, list) {
     <div class="uirail"><i></i><i></i><i></i><i></i></div>
     <div class="uicap"><i></i><i></i></div>` : '';
   return `<article class="pcard">
-    <header><h2>${p.name}</h2><span class="surface">${p.surface} · ${p.ratio.join(':')}</span></header>
+    <header><h2>${t(p.name)}</h2><span class="surface">${t(p.surface)} · ${p.ratio.join(':')}</span></header>
     <div class="phone" style="aspect-ratio:${ar}"><canvas id="cv-${p.id}" width="${p.ratio[0] * 60}" height="${p.ratio[1] * 60}"></canvas><div class="ui">${zones}</div></div>
     ${p.id === 'xhs' ? '<div class="xhs-title" aria-hidden="true"><i style="width:90%"></i><i style="width:55%"></i></div>' : ''}
     <div class="row" style="justify-content:space-between;align-items:flex-end">
       <div class="score">${pct(r.score)}<small> /100</small></div>
-      ${i === 0 ? '<span class="pinned">top pick</span>' : `<span class="note mono">#${i + 1} of ${list.length}</span>`}
+      ${i === 0 ? `<span class="pinned">${t('top pick')}</span>` : `<span class="note mono">${t('#{i} of {n}', { i: i + 1, n: list.length })}</span>`}
     </div>
-    <div class="note mono">${esc(r.note)}</div>
-    <div class="chips">${r.top.map((k) => `<span class="chip">${FACTOR_COPY[k][0]}</span>`).join('')}</div>
-    ${r.m[r.weak] < 0.45 && p.w[r.weak] >= 0.7 ? `<p class="why meh">Watch out: ${FACTOR_COPY[r.weak][1]}.</p>` : ''}
-    <p class="why"><b>Framing rule:</b> ${p.frame.rule}. ${p.why}</p>
-    <div class="alts">${list.slice(0, 5).map((x, j) => `<button data-alt="${j}" data-plat="${p.id}" aria-pressed="${i === j}" aria-label="Option ${j + 1}"><img src="${x.it.s.url}" alt=""></button>`).join('')}</div>
-    <button class="btn sm primary" data-export-cover="${p.id}">Export ${p.ratio.join(':')} cover</button>
+    <div class="note mono">${esc(framingText(r))}</div>
+    <div class="chips">${r.top.map((k) => `<span class="chip">${t(FACTOR_COPY[k][0])}</span>`).join('')}</div>
+    ${r.m[r.weak] < 0.45 && p.w[r.weak] >= 0.7 ? `<p class="why meh">${t('Watch out: {x}.', { x: t(FACTOR_COPY[r.weak][1]) })}</p>` : ''}
+    <p class="why"><b>${t('Framing rule:')}</b> ${t(p.frame.rule)}. ${t(p.why)}</p>
+    <div class="alts">${list.slice(0, 5).map((x, j) => `<button data-alt="${j}" data-plat="${p.id}" aria-pressed="${i === j}" aria-label="${t('Option {n}', { n: j + 1 })}"><img src="${x.it.s.url}" alt=""></button>`).join('')}</div>
+    <button class="btn sm primary" data-export-cover="${p.id}">${t('Export {r} cover', { r: p.ratio.join(':') })}</button>
   </article>`;
 }
 
@@ -1311,7 +1466,7 @@ function drawCover(p, r) {
 }
 
 async function exportCover(p, r) {
-  setBusy('Rendering cover…');
+  setBusy(t('Rendering cover…'));
   const full = await fullRender(r.it.s, 2600);
   const W = 1080, H = Math.round((1080 * p.ratio[1]) / p.ratio[0]);
   const out = document.createElement('canvas');
@@ -1330,6 +1485,10 @@ document.addEventListener('click', async (e) => {
   if (goBtn) { go(goBtn.dataset.go); return; }
   const ex = e.target.closest('[data-example]');
   if (ex) { S.brief = ex.dataset.example; $('#briefText').value = S.brief; $('#parsed').innerHTML = parsedChips(parseDirection(S.brief)); return; }
+  const pre = e.target.closest('[data-preset]');
+  if (pre) { addToBrief(pre.dataset.preset); $('#briefText').value = S.brief; $('#parsed').innerHTML = parsedChips(parseDirection(S.brief)); return; }
+  const tr = e.target.closest('[data-trend]');
+  if (tr) { const x = S.trends?.list?.[+tr.dataset.trend]; if (x) { S.brief = x.brief; $('#briefText').value = S.brief; $('#parsed').innerHTML = parsedChips(parseDirection(S.brief)); $('#briefText').focus(); } return; }
   const el = e.target.closest('[data-act]');
   if (!el) return;
   const id = el.dataset.id;
@@ -1339,16 +1498,16 @@ document.addEventListener('click', async (e) => {
     case 'keepProfile': S.confirmDelete = false; render(); break;
     case 'deleteProfile':
       S.confirmDelete = false;
-      setBusy('Deleting your profile…');
-      try { await S.vault?.clear(); } catch (e) { toast("Couldn't delete everything. Try again."); }
+      setBusy(t('Deleting your profile…'));
+      try { await S.vault?.clear(); } catch (e) { toast(t("Couldn't delete everything. Try again.")); }
       setBusy(null);
       S.refs = []; S.sampleRefs = false;
       rebuildProfile(); if (S.culled) rescore(); render();
-      toast('Profile deleted.');
+      toast(t('Profile deleted.'));
       break;
     case 'removeRef': {
       const ref = S.refs.find((r) => r.id === id);
-      try { await S.vault?.delRef(id); } catch (e) { toast(`Couldn't remove ${ref?.name}.`); break; }
+      try { await S.vault?.delRef(id); } catch (e) { toast(t("Couldn't remove {name}.", { name: ref?.name })); break; }
       S.refs = S.refs.filter((r) => r.id !== id);
       rebuildProfile(); if (S.culled) rescore(); render();
       break;
@@ -1358,6 +1517,7 @@ document.addEventListener('click', async (e) => {
     case 'clearShots': S.shots = []; S.sampleShots = false; S.culled = false; S.picks = []; render(); break;
     case 'cull': startCull(); break;
     case 'runAi': runClaudeSelection(); break;
+    case 'trends': loadTrends(); break;
     case 'stopAi': S.ai?.ctrl?.abort(); break;
     case 'localSelect': useLocalSelection(); break;
     case 'inspect': S.inspect = id; render(); break;
@@ -1370,7 +1530,7 @@ document.addEventListener('click', async (e) => {
     case 'applyAll': {
       const a = adjFor(S.active);
       S.picks.forEach((p) => { S.adj[p.id] = { ...a }; delete S.editedCache[p.id]; });
-      toast(`Applied to ${S.picks.length} picks`); break;
+      toast(t('Applied to {n} picks', { n: S.picks.length })); break;
     }
     case 'exportOne': exportOne(byId(S.active)); break;
     case 'zoom': openZoom(byId(S.active)); break;

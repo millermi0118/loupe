@@ -3,6 +3,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import { loadDotEnv, loadConfig } from './config.js';
 import { createSelector } from './judge.js';
 import { dailyBudget } from './pricing.js';
+import { createTrends } from './trends.js';
 import { createServer, consoleLogger } from './server.js';
 
 loadDotEnv();
@@ -18,7 +19,8 @@ if (!config.hasApiKey) {
 const client = new Anthropic({ maxRetries: 1, timeout: config.requestTimeoutMs });
 const budget = dailyBudget(config.dailyBudgetUsd);
 const select = createSelector({ client, model: config.model, effort: config.effort, fallbacks: config.fallbacks, logger: consoleLogger, budget });
-const server = createServer({ config, select, budget, logger: consoleLogger });
+const trends = createTrends({ client, model: config.model, effort: config.effort, logger: consoleLogger, budget });
+const server = createServer({ config, select, trends, budget, logger: consoleLogger });
 
 server.listen(config.port, config.host, () => {
   const { port } = server.address();

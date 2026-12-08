@@ -16,6 +16,13 @@ Built for creators (Gen Z, Gen Alpha) and the entertainment industry.
 
 The full design, including what changes for production, is in [`app/blueprint.html`](app/blueprint.html) (also linked as "How it works" in the app).
 
+## Languages, briefs, formats, shot types
+
+- **Languages:** English and 简体中文, picked from the browser language or the switcher in the header. Briefs can be written in either; Claude answers in the chosen language. Strings live in `app/js/i18n.js` (English text is the key; add a language by adding a dictionary).
+- **Brief library:** tap-to-add descriptions (count, look, moments, shot types, platform) under the brief, plus **Suggest trending briefs**: Claude searches the web through the backend (`POST /api/trends`, cached) or, inside the artifact, suggests from its own knowledge.
+- **Uploads:** JPEG, PNG, WebP, HEIC (converted in the browser when it can't decode it natively; capture time kept) and PDF (each page becomes a frame, up to 40 pages). Converters load from the CDN only when needed; originals never leave the device.
+- **Shot types:** close-up, half body, full body, side profile, group, scene. Estimated on the device from face size, head turn and face count; replaced by Claude's classification once Claude has looked. Filter by them on the Pick step, or ask for them in the brief ("3 close-ups, 2 full body", "2张特写 3张全身").
+
 ## Run it locally
 
 No build step. Serve the `app` folder and open it in a browser:
@@ -59,6 +66,9 @@ app/
     engine.js       profile, brief parsing, clustering, bursts, scoring, ranker, selection
     analyze.js      per-photo measurements, embeddings, skin stats
     faces.js        face detection + 68 landmarks (face-api / TF.js)
+    i18n.js         interface languages (English, 简体中文)
+    shots.js        shot categories (close-up, full body, ...)
+    formats.js      HEIC and PDF uploads
     edit.js         face-only retouch, manual adjustments (3D LUT), grain
     shape.js        face reshape warps, face proportions, proportion matching
     covers.js       per-platform framing and cover ranking

@@ -99,6 +99,20 @@ checks, body-size and rate limits, error mapping, static file serving, and that 
   "limits": { "maxReferences": 3, "maxCandidates": 40, "maxImageBytes": 524288, "maxImageSide": 1024 } }
 ```
 
+### `POST /api/trends`
+
+`{"lang": "en" | "zh"}` → 6-8 trending photo ideas for Instagram, TikTok, Xiaohongshu and Douyin, each with a
+ready-to-use brief. Claude searches the web (`web_search`, at most 3 searches) and answers in the requested
+language. Results are cached per language for 6 hours, so repeat visits cost nothing; concurrent requests share
+one search. Same origin, rate-limit and budget checks as `/api/select`. Web search must be allowed for your
+organization in the Anthropic Console.
+
+```json
+{ "requestId": "…", "trends": [{ "title": "Night flash candids", "brief": "6 picks, direct flash, candid close-ups",
+  "why": "Hard-flash party shots are all over TikTok and IG", "platforms": ["tt", "ig"], "sources": ["https://…"] }],
+  "cached": false, "webSearches": 2, "costUsd": 0.041, "model": "claude-opus-5-5" }
+```
+
 ### `POST /api/select`
 
 `Content-Type: application/json`
@@ -107,6 +121,7 @@ checks, body-size and rate limits, error mapping, static file serving, and that 
 {
   "brief": "6 picks, warm golden film vibe, no closed eyes",
   "target": 6,
+  "lang": "en",
   "styleTags": ["Warm", "Soft contrast"],
   "references": [{ "id": "ref-1", "data": "<base64 JPEG>" }],
   "candidates": [{
@@ -119,6 +134,7 @@ checks, body-size and rate limits, error mapping, static file serving, and that 
 
 - `references`: up to 3 past posts. `candidates`: up to 40 frames, all sent to Claude in one request.
 - `target`: how many to choose, 1 to the number of candidates (default 6).
+- `lang`: `en` or `zh`; Claude writes its notes and reasons in that language (default `en`).
 - `data`: plain base64 JPEG (no `data:` prefix), at most 512 KB decoded and 1024 px on the long side.
 - `meta` (optional): only these typed fields. `flags` from `blurry`, `dark`, `bright`, `eyes_closed`, `no_face`.
   No free text is accepted, so metadata can't carry instructions to the model.
@@ -133,7 +149,7 @@ Response:
   "ranking": ["p12", "p15", "p3"],
   "results": [
     { "id": "p12", "person": true, "eyes_open": 0.95, "expression": 0.8, "angle": 0.85,
-      "taste": 0.72, "faces": [[0.31, 0.22, 0.52, 0.5]], "note": "Genuine smile, eyes open" }
+      "taste": 0.72, "faces": [[0.31, 0.22, 0.52, 0.5]], "shot": "half_body", "note": "Genuine smile, eyes open" }
   ],
   "missing": [],
   "filledFromRanking": false,
@@ -144,6 +160,7 @@ Response:
 }
 ```
 
+`shot` is Claude's shot category: `close_up`, `half_body`, `full_body`, `side_profile`, `group` or `scene`.
 `selected` is Claude's choice in order (`byClaude: false` marks a slot filled from Claude's ranking
 when it returned fewer than asked). `ranking` lists every candidate, best first. `costUsd` is an
 estimate from list prices; the Anthropic Console is the source of truth.
@@ -168,6 +185,8 @@ and `"status":"success"` or `"failure"` with the error. Never the API key, image
   This stops other websites using a visitor's browser, **not** scripts calling the URL directly.
 - Strict input checks: count, byte size, JPEG signature and dimensions, base64, ids, typed metadata,
   no unknown fields. No URLs, storage keys or user ids are accepted from the client.
+- Rate limits count each visitor separately behind Render's proxy (the address the proxy appends to
+  `X-Forwarded-For`; set `TRUST_PROXY=true` on other hosts with a proxy in front).
 - Cost control: one request per cull, at most 40 previews, an in-memory daily budget (default $5),
   20 requests per minute per address, 2 Claude calls at once, one SDK retry.
 - Privacy: only 480px previews leave the browser; no originals, GPS or file names. Images are not stored.

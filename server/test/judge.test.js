@@ -19,6 +19,14 @@ test('prompt keeps the judging rules and asks Claude to choose from the images',
   assert.match(p, /Be strict: blinks, half-closed eyes/);
   assert.match(p, /photo 1: taken 18:42:05; 4000x3000; scene A; burst #3 \(4 near-identical frames\); local checks: looks blurry/);
   assert.match(p, /usual editing style: Warm, Soft contrast/);
+  assert.match(p, /shot: close_up/);
+  assert.match(p, /Write every note and reason in English/);
+  assert.match(selectPrompt({ nRefs: 0, n: 1, target: 1, brief: '', lang: 'zh' }), /Write every note and reason in Simplified Chinese/);
+});
+
+test('shot categories are kept when valid', () => {
+  const out = normalizeSelection({ photos: [photo(1, { shot: 'full_body' }), photo(2, { shot: 'selfie' })], ranking: [1, 2], selected: [{ photo: 1, reason: 'r' }] }, ['a', 'b'], 1);
+  assert.deepEqual(out.results.map((r) => r.shot), ['full_body', null]);
 });
 
 test('normalizeSelection maps numbers to ids, clamps, dedupes and fills a short selection', () => {

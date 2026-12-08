@@ -20,7 +20,10 @@ function metaLine(n, m) {
   return `photo ${n}: ${parts.join('; ') || 'no metadata'}`;
 }
 
-export function selectPrompt({ nRefs, n, target, brief, styleTags = [], metas = [] }) {
+export const SHOTS = ['close_up', 'half_body', 'full_body', 'side_profile', 'group', 'scene'];
+const LANG_NAMES = { en: 'English', zh: 'Simplified Chinese' };
+
+export function selectPrompt({ nRefs, n, target, brief, styleTags = [], metas = [], lang = 'en' }) {
   return `You are culling a photo shoot for a content creator and choosing which photos they should post.
 ${nRefs ? `Images 1 to ${nRefs} are photos this creator already edited and posted. Study them for the creator's taste: subjects, poses, angles, expressions, framing and mood.
 Images ${nRefs + 1} to ${nRefs + n} are candidates from a new shoot. Call them photo 1 to ${n}.` : `The ${n} images are candidates from a new shoot, photo 1 to ${n}.`}
@@ -39,9 +42,11 @@ Rules:
 For every candidate, rate:
 person: whether a person is the subject. eyes_open, expression, angle: 0-1. taste: 0-1, how likely this creator would post it.
 faces: a box around each visible face (forehead to chin) as fractions of image width and height, 0 to 1. Empty array if none.
+shot: close_up (head and shoulders fill the frame), half_body (waist up), full_body (head to feet), side_profile (face turned to profile), group (two or more people as the subject) or scene (no main person, e.g. place, food, detail).
 note: at most 8 words on the deciding reason.
 ranking: every candidate's photo number, best first.
-selected: exactly ${target} photos in ranked order, each with a reason of at most 15 words naming what you saw.`;
+selected: exactly ${target} photos in ranked order, each with a reason of at most 15 words naming what you saw.
+Write every note and reason in ${LANG_NAMES[lang] || 'English'}.`;
 }
 
 // Structured outputs schema. Numeric ranges aren't expressible here, so they're enforced below.
@@ -60,9 +65,10 @@ export const SELECT_SCHEMA = {
           angle: { type: 'number' },
           taste: { type: 'number' },
           faces: { type: 'array', items: { type: 'array', items: { type: 'number' } } },
+          shot: { type: 'string', enum: SHOTS },
           note: { type: 'string' },
         },
-        required: ['photo', 'person', 'eyes_open', 'expression', 'angle', 'taste', 'faces', 'note'],
+        required: ['photo', 'person', 'eyes_open', 'expression', 'angle', 'taste', 'faces', 'shot', 'note'],
         additionalProperties: false,
       },
     },
@@ -109,6 +115,7 @@ export function normalizeSelection(parsed, candidateIds, target) {
       angle: round3(clamp01(r.angle)),
       taste: round3(clamp01(r.taste)),
       faces: validBoxes(r.faces),
+      shot: SHOTS.includes(r.shot) ? r.shot : null,
       note: cleanText(r.note, 70),
     });
   }

@@ -59,6 +59,12 @@ test('validates target, style tags and metadata', () => {
   rejects(m, 'invalid_meta');
 });
 
+test('lang defaults to en and must be supported', () => {
+  assert.equal(parseSelectRequest(request(1, 0), LIMITS).lang, 'en');
+  assert.equal(parseSelectRequest({ ...request(1, 0), lang: 'zh' }, LIMITS).lang, 'zh');
+  rejects({ ...request(1, 0), lang: 'xx' }, 'invalid_lang');
+});
+
 test('rejects unknown fields such as client-supplied user ids or URLs', () => {
   rejects({ ...request(1, 0), userId: 'someone-else' }, 'unknown_field');
   rejects({ ...request(1, 0), candidates: [{ id: 'a', url: 'https://example.com/x.jpg' }] }, 'unknown_field');

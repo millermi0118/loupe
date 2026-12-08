@@ -56,6 +56,8 @@ export function loadConfig(env = process.env) {
       maxBriefChars: 500,
     },
     rateLimitPerMinute: int(env.RATE_LIMIT_PER_MINUTE, 20, 1, 1000),
+    // Render (and similar hosts) put a proxy in front; trust the address it appends
+    trustProxy: env.TRUST_PROXY ? env.TRUST_PROXY === '1' || env.TRUST_PROXY === 'true' : Boolean(env.RENDER),
     maxConcurrent: int(env.MAX_CONCURRENT, 2, 1, 32),
     requestTimeoutMs: int(env.REQUEST_TIMEOUT_MS, 180000, 5000, 600000),
     // estimated Anthropic spend per UTC day before /api/select refuses (0 = no cap)

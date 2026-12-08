@@ -15,6 +15,7 @@ const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const B64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 const TAG_RE = /^[\p{L}\p{N} &'+-]{1,40}$/u;
 const ISO_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
+export const LANGS = new Set(['en', 'zh']);
 export const FLAGS = new Set(['blurry', 'dark', 'bright', 'eyes_closed', 'no_face']);
 const SOF = new Set([0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf]);
 
@@ -94,7 +95,7 @@ const cleanBrief = (s) => s.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/
 
 export function parseSelectRequest(body, limits) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, 'invalid_body', 'Body must be a JSON object');
-  const allowed = new Set(['brief', 'target', 'styleTags', 'references', 'candidates']);
+  const allowed = new Set(['brief', 'target', 'styleTags', 'lang', 'references', 'candidates']);
   const extra = Object.keys(body).filter((k) => !allowed.has(k));
   if (extra.length) throw new HttpError(400, 'unknown_field', `Unknown field: ${extra[0]}`);
 
@@ -106,6 +107,9 @@ export function parseSelectRequest(body, limits) {
   if (!Array.isArray(styleTags) || styleTags.length > 12 || styleTags.some((t) => typeof t !== 'string' || !TAG_RE.test(t))) {
     throw new HttpError(400, 'invalid_style_tags', 'styleTags must be up to 12 short words');
   }
+
+  const lang = body.lang ?? 'en';
+  if (!LANGS.has(lang)) throw new HttpError(400, 'invalid_lang', `lang must be one of ${[...LANGS].join(', ')}`);
 
   const refs = body.references ?? [];
   const cands = body.candidates;
@@ -124,5 +128,5 @@ export function parseSelectRequest(body, limits) {
     if (ids.has(x.id)) throw new HttpError(400, 'duplicate_id', `Duplicate id: ${x.id}`);
     ids.add(x.id);
   }
-  return { brief: cleanBrief(brief), target, styleTags, references, candidates };
+  return { brief: cleanBrief(brief), target, styleTags, lang, references, candidates };
 }
